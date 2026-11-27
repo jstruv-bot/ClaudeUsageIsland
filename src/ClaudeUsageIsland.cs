@@ -243,6 +243,7 @@ namespace ClaudeUsageIsland
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
@@ -669,7 +670,8 @@ namespace ClaudeUsageIsland
         protected override void WndProc(ref Message m)
         {
             // Caption right-click (from the drag trick) -> our menu instead of the system menu.
-            if (m.Msg == 0x7B /*WM_CONTEXTMENU*/) { menu.Show(Cursor.Position); return; }
+            // The menu only closes on an outside click if our app is in the foreground, and WS_EX_NOACTIVATE prevents that.
+            if (m.Msg == 0x7B /*WM_CONTEXTMENU*/) { SetForegroundWindow(Handle); menu.Show(Cursor.Position); return; }
             if (m.Msg == 0xA3 /*WM_NCLBUTTONDBLCLK*/) return;
             base.WndProc(ref m);
         }
