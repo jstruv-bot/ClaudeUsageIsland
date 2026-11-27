@@ -1,0 +1,30 @@
+name: macOS build
+
+on:
+  push:
+    paths:
+      - "mac/**"
+      - ".github/workflows/mac.yml"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bash mac/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeUsageIsland-mac
+          path: mac/dist/ClaudeUsageIsland-mac.zip
+      - name: Attach to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" mac/dist/ClaudeUsageIsland-mac.zip --clobber --repo "${{ github.repository }}"
