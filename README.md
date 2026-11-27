@@ -65,6 +65,10 @@ This writes `dist\ClaudeUsageIsland.exe`. Close any running copy first, or the b
 
 Right-click the pill and turn off **Start with Windows**, then choose **Exit**. Delete the exe and the `%APPDATA%\ClaudeUsageIsland` folder.
 
+## License
+
+[MIT](LICENSE)
+
 ---
 
 Not affiliated with or endorsed by Anthropic.
