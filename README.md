@@ -10,7 +10,7 @@ A tiny always-on-top overlay for Windows that shows your Claude usage limits as 
 
 ## Download
 
-Grab `ClaudeUsageIsland.exe` from the [latest release](https://github.com/jstruv-bot/ClaudeUsageIsland/releases/latest) and run it. There's nothing to install, and it's a single ~45 KB file with no dependencies.
+Grab `ClaudeUsageIsland.exe` from the [latest release](https://github.com/jstruv-bot/ClaudeUsageIsland/releases/latest) and run it. There's nothing to install, and it's a single ~40 KB file with no dependencies.
 
 The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Click **More info → Run anyway**, or build it yourself (see below).
 
