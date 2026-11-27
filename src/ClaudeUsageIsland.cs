@@ -449,24 +449,16 @@ namespace ClaudeUsageIsland
                 if (wins.Count == 0)
                 {
                     string msg = lastError ?? (snapshot == null ? "Claude usage..." : "Nothing selected");
-                    float dotX = x;
-                    ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(lastError != null ? Amber : Accent)) gg.FillEllipse(b, dotX, h / 2f - 3f * s, 6f * s, 6f * s); });
-                    x += 12f * s;
+                    Color mc = lastError != null ? Amber : TextColor;
                     float tw = g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
                     float tx = x;
-                    ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(TextColor)) gg.DrawString(msg, fLabel, b, new RectangleF(tx, 0, tw + 4, h), sf); });
+                    ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(mc)) gg.DrawString(msg, fLabel, b, new RectangleF(tx, 0, tw + 4, h), sf); });
                     x += tw;
                     h = island ? 30f * s : 26f * s;
                 }
                 else
                 {
-                    float gap = island ? 14f * s : 9f * s;
-                    if (island)
-                    {
-                        float dx = x;
-                        ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(Accent)) gg.FillEllipse(b, dx, cy1 - 3f * s, 6f * s, 6f * s); });
-                        x += 6f * s + 9f * s;
-                    }
+                    float gap = island ? 14f * s : 12f * s;
                     for (int i = 0; i < wins.Count; i++)
                     {
                         UsageWindow w = wins[i];
@@ -514,20 +506,17 @@ namespace ClaudeUsageIsland
                             float hh = h;
                             ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fBig, b, new RectangleF(px, 0, pw + 4, hh), sf); });
                             x += pw;
-                            if (i < wins.Count - 1)
-                            {
-                                float sepX = x + gap / 2f - 1.5f * s;
-                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(TrackColor)) gg.FillEllipse(b, sepX, hh / 2f - 1.5f * s, 3f * s, 3f * s); });
-                            }
                         }
                         if (i < wins.Count - 1) x += gap;
                     }
                     if (stale)
                     {
-                        float sx = x + 7f * s;
-                        float yy = cy1;
-                        ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(Amber)) gg.FillEllipse(b, sx, yy - 2.5f * s, 5f * s, 5f * s); });
-                        x += 12f * s;
+                        string note = lastError.Split(new[] { " - ", "," }, StringSplitOptions.None)[0];
+                        float nw = g.MeasureString(note, fLabel, PointF.Empty, sf).Width;
+                        float nx = x + gap;
+                        float yy = island ? cy1 : h / 2f;
+                        ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(Amber)) gg.DrawString(note, fLabel, b, new RectangleF(nx, yy - 10f * s, nw + 4, 20f * s), sf); });
+                        x = nx + nw;
                     }
                 }
 
