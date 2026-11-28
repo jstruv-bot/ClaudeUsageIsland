@@ -1,6 +1,6 @@
 # Claude Usage Island
 
-A tiny always-on-top overlay for Windows that shows your Claude usage limits as a small pill you can place anywhere on screen.
+A tiny always-on-top overlay for **Windows and macOS** that shows your Claude usage limits as a small pill you can place anywhere on screen.
 
 ![Claude Usage Island](docs/screenshot.png)
 
@@ -10,13 +10,31 @@ A tiny always-on-top overlay for Windows that shows your Claude usage limits as 
 
 ## Download
 
-Grab `ClaudeUsageIsland.exe` from the [latest release](https://github.com/jstruv-bot/ClaudeUsageIsland/releases/latest) and run it. There's nothing to install, and it's a single ~40 KB file with no dependencies.
+Get the latest version from the [releases page](https://github.com/jstruv-bot/ClaudeUsageIsland/releases/latest).
+
+### Windows
+
+Download `ClaudeUsageIsland.exe` and run it. There's nothing to install, and it's a single ~40 KB file with no dependencies.
 
 The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Click **More info → Run anyway**, or build it yourself (see below).
 
-**Requirements**
-- Windows 10 or 11 (uses the .NET Framework 4.x that ships with Windows)
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and signed in with a Claude subscription. The app reuses that login.
+Requires Windows 10 or 11 (it uses the .NET Framework 4.x that ships with Windows).
+
+### macOS
+
+Download `ClaudeUsageIsland-mac.zip`, unzip it, and move **ClaudeUsageIsland.app** to your Applications folder. It's a universal app for both Apple Silicon and Intel Macs.
+
+The app isn't notarized by Apple, so macOS blocks it the first time you open it. To allow it:
+- **macOS 15 or later:** try to open it, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- **macOS 12–14:** right-click the app, choose **Open**, then click **Open** again.
+
+Alternatively, run `xattr -dr com.apple.quarantine /Applications/ClaudeUsageIsland.app` in Terminal.
+
+Requires macOS 12 or later.
+
+### Both
+
+You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and signed in with a Claude subscription. The app reuses that login.
 
 ## Usage
 
@@ -24,7 +42,8 @@ The exe isn't code-signed, so Windows SmartScreen may warn you the first time. C
 |---|---|
 | Drag the pill | Move it anywhere; the position is remembered |
 | Click the pill | Refresh now |
-| Right-click the pill or tray icon | Menu |
+| Right-click the pill (Mac: also Control-click) | Menu |
+| Tray icon (Windows) / menu bar icon (Mac) | Menu, plus your session usage at a glance |
 | Hover | Show reset times (if *Style → Expand on hover* is on) |
 
 Menu options:
@@ -34,36 +53,52 @@ Menu options:
 - **Size**: Small / Medium / Large
 - **Opacity**
 - **Refresh every**: 1 / 2 / 5 / 10 minutes
-- **Click-through**: mouse clicks pass through the pill (use the tray icon for the menu)
-- **Start with Windows**
+- **Click-through**: mouse clicks pass through the pill (use the tray or menu bar icon for the menu)
+- **Start with Windows** / **Open at Login** (Mac, macOS 13 or later)
 
-The tray icon shows a ring for your session usage, and its tooltip lists both limits with reset times.
+The tray / menu bar icon shows a ring for your session usage (on Mac, with the percentage next to it), and its tooltip lists both limits with reset times.
 
 If the numbers can't be updated, the last values stay on screen with the reason in amber, e.g. *Offline* or *Login expired*. Claude Code's login token lasts a few hours and is renewed when you use Claude Code, so opening Claude Code fixes *Login expired*.
 
 ## How it works
 
-The app reads the access token from `%USERPROFILE%\.claude\.credentials.json` (or `%CLAUDE_CONFIG_DIR%`), which Claude Code creates when you sign in. It then calls the same usage endpoint Claude Code uses (`https://api.anthropic.com/api/oauth/usage`).
+The app reads the access token that Claude Code saves when you sign in:
+- **Windows:** `%USERPROFILE%\.claude\.credentials.json` (or `%CLAUDE_CONFIG_DIR%`)
+- **macOS:** the `Claude Code-credentials` item in your login Keychain, read with Apple's `security` tool, falling back to `~/.claude/.credentials.json`
 
-- **Read-only:** it never writes the credentials file or refreshes the token, so it can't interfere with your Claude Code login.
+It then calls the same usage endpoint Claude Code uses (`https://api.anthropic.com/api/oauth/usage`).
+
+- **Read-only:** it never writes the credentials or refreshes the token, so it can't interfere with your Claude Code login.
 - **Talks only to Anthropic:** the token is sent only to `api.anthropic.com`. There's no telemetry and no other network traffic.
 - **Unofficial:** that endpoint isn't a public, documented API and could change.
 
-Settings are stored in `%APPDATA%\ClaudeUsageIsland\settings.ini`.
+Settings are stored in `%APPDATA%\ClaudeUsageIsland\settings.ini` on Windows and in the app's preferences on Mac (`defaults read io.github.jstruv-bot.ClaudeUsageIsland`).
 
 ## Build from source
 
-No SDK needed. The build uses the C# compiler that comes with Windows:
+**Windows:** no SDK needed. The build uses the C# compiler that comes with Windows:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-This writes `dist\ClaudeUsageIsland.exe`. Close any running copy first, or the build can't overwrite the exe. The whole app is a single file, `src/ClaudeUsageIsland.cs`. It's limited to C# 5 because that's what the built-in compiler supports. See [HANDOFF.md](HANDOFF.md) for architecture notes.
+This writes `dist\ClaudeUsageIsland.exe`. Close any running copy first, or the build can't overwrite the exe. The whole app is a single file, `src/ClaudeUsageIsland.cs`. It's limited to C# 5 because that's what the built-in compiler supports.
+
+**macOS:** needs the Xcode command line tools (`xcode-select --install`):
+
+```bash
+bash mac/build.sh
+```
+
+This writes `mac/dist/ClaudeUsageIsland.app` and a zip. The app is a single Swift file, `mac/ClaudeUsageIsland.swift`. GitHub Actions builds it on every change under `mac/` and attaches the zip to each release.
+
+See [HANDOFF.md](HANDOFF.md) for architecture notes.
 
 ## Uninstall
 
-Right-click the pill and turn off **Start with Windows**, then choose **Exit**. Delete the exe and the `%APPDATA%\ClaudeUsageIsland` folder.
+**Windows:** right-click the pill and turn off **Start with Windows**, then choose **Exit**. Delete the exe and the `%APPDATA%\ClaudeUsageIsland` folder.
+
+**macOS:** turn off **Open at Login** in the menu, choose **Quit**, and move the app to the Trash. To remove its settings too, run `defaults delete io.github.jstruv-bot.ClaudeUsageIsland`.
 
 ## License
 

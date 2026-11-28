@@ -14,6 +14,18 @@ A small Windows overlay app (`.exe`) that shows Claude usage limits (5-hour sess
 - While a drag is in progress (`dragging`), `Render()` keeps the window's current position, so timer-driven re-renders can't move it.
 - Removed the empty `if (draw) { }` and the unused `Icon old`.
 
+## macOS version (`mac/`)
+- `mac/ClaudeUsageIsland.swift` is a single-file Swift/AppKit port with the same features as the Windows app.
+  - **Window and menus:** a borderless non-activating `NSPanel` at `.statusBar` level, on all Spaces including fullscreen. There's an `NSStatusItem` (session ring + %) instead of the tray icon. Settings live in `UserDefaults` (same key names). "Open at Login" uses `SMAppService` (macOS 13+).
+  - **Login:** the token is read with `/usr/bin/security find-generic-password -s "Claude Code-credentials" -w`. Claude Code creates that item with the same tool, so this doesn't trigger a Keychain prompt. It falls back to `~/.claude/.credentials.json`.
+  - **Coordinates:** AppKit is y-up. The anchor point is the left/center/right edge (by third) and the top/bottom edge (by half of `visibleFrame`), the same as Windows. The default is the top-right, under the menu bar.
+  - **Interaction:** drag is handled manually in `mouseDown/Dragged/Up`, not with the HTCAPTION trick. Hover polls `NSEvent.mouseLocation` every 120 ms.
+- **Build:** `mac/build.sh` uses `swiftc -swift-version 5 -parse-as-library` for arm64 + x86_64, then `lipo`, icon generation (`make_icon.swift` → `iconutil`), ad-hoc `codesign`, and a zip.
+- **CI:** `.github/workflows/mac.yml` runs on macos-latest on any change under `mac/`. It builds, uploads the zip, smoke-tests (launches the app, checks it stays running, `screencapture`), and on a published release attaches the zip.
+- **Can't build locally:** there's no Mac here, so all Mac verification goes through CI.
+- **Verified in CI:** it compiles with no warnings, launches and stays up, and draws the pill (top-right, showing "Sign in to Claude Code first" because the runner has no login) and the menu bar ring.
+- **Not verified:** live data on a real Mac, the Keychain read, drag/lock/hover, the menus, click-through, Open at Login, and multi-monitor setups.
+
 ## Files
 | Path | What |
 |---|---|
