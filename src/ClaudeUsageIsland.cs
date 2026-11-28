@@ -52,6 +52,7 @@ namespace ClaudeUsageIsland
         public int RefreshSeconds = 120;
         public bool ClickThrough = false;
         public bool ExpandOnHover = true;
+        public bool CountdownLabels = false;
 
         public static string Dir
         {
@@ -85,6 +86,7 @@ namespace ClaudeUsageIsland
                         case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(30, n); break;
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
                         case "ExpandOnHover": if (bool.TryParse(v, out b)) s.ExpandOnHover = b; break;
+                        case "CountdownLabels": if (bool.TryParse(v, out b)) s.CountdownLabels = b; break;
                     }
                 }
             }
@@ -113,6 +115,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("RefreshSeconds=" + RefreshSeconds);
                 sb.AppendLine("ClickThrough=" + ClickThrough);
                 sb.AppendLine("ExpandOnHover=" + ExpandOnHover);
+                sb.AppendLine("CountdownLabels=" + CountdownLabels);
                 File.WriteAllText(FilePath, sb.ToString());
             }
             catch { }
@@ -396,6 +399,14 @@ namespace ClaudeUsageIsland
             return (int)d.TotalDays + "d " + d.Hours + "h";
         }
 
+        static string Countdown(DateTime resetsUtc)
+        {
+            TimeSpan d = resetsUtc - DateTime.UtcNow;
+            if (d.TotalDays >= 1) return (int)d.TotalDays + "d";
+            if (d.TotalHours >= 1) return (int)d.TotalHours + "h";
+            return Math.Max(0, (int)Math.Ceiling(d.TotalMinutes)) + "m";
+        }
+
         static string Pct(double p) { return Math.Round(p).ToString(CultureInfo.InvariantCulture) + "%"; }
 
         // ------------------------------------------------------------ drawing
@@ -466,9 +477,10 @@ namespace ClaudeUsageIsland
                         Color c = ColorFor(w.Percent);
                         string pct = Pct(w.Percent);
                         float startX = x;
+                        string countdown = (w.Key == "five_hour" || w.Key == "seven_day") && settings.CountdownLabels && w.ResetsUtc.HasValue ? Countdown(w.ResetsUtc.Value) : null;
                         if (island)
                         {
-                            string label = w.Short;
+                            string label = countdown ?? w.Short;
                             float lw = g.MeasureString(label, fLabel, PointF.Empty, sf).Width;
                             float bw = 34f * s, bh = 5f * s;
                             float pw = g.MeasureString(pct, fPct, PointF.Empty, sf).Width;
@@ -502,9 +514,16 @@ namespace ClaudeUsageIsland
                         }
                         else
                         {
+                            float hh = h;
+                            if (countdown != null)
+                            {
+                                float cw = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
+                                float cx = x;
+                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(DimColor)) gg.DrawString(countdown, fLabel, b, new RectangleF(cx, 0, cw + 4, hh), sf); });
+                                x += cw + 5f * s;
+                            }
                             float pw = g.MeasureString(pct, fBig, PointF.Empty, sf).Width;
                             float px = x;
-                            float hh = h;
                             ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fBig, b, new RectangleF(px, 0, pw + 4, hh), sf); });
                             x += pw;
                         }
@@ -785,6 +804,8 @@ namespace ClaudeUsageIsland
             show.DropDownItems.Add(Item("Session limit (5h)", settings.ShowSession, delegate { settings.ShowSession = !settings.ShowSession; Changed(); }));
             show.DropDownItems.Add(Item("Weekly limit (7d)", settings.ShowWeekly, delegate { settings.ShowWeekly = !settings.ShowWeekly; Changed(); }));
             show.DropDownItems.Add(Item("Model-specific weekly limits (when reported)", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
+            show.DropDownItems.Add(new ToolStripSeparator());
+            show.DropDownItems.Add(Item("Countdown labels (time until reset)", settings.CountdownLabels, delegate { settings.CountdownLabels = !settings.CountdownLabels; Changed(); }));
             menu.Items.Add(show);
 
             ToolStripMenuItem size = new ToolStripMenuItem("Size");

@@ -15,7 +15,7 @@ final class Settings {
             "Style": "Island", "Size": "Medium",
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true,
             "Opacity": 95, "RefreshSeconds": 120,
-            "ClickThrough": false, "ExpandOnHover": true, "Locked": false,
+            "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
         ])
     }
 
@@ -29,6 +29,7 @@ final class Settings {
     var clickThrough: Bool { get { d.bool(forKey: "ClickThrough") } set { d.set(newValue, forKey: "ClickThrough") } }
     var expandOnHover: Bool { get { d.bool(forKey: "ExpandOnHover") } set { d.set(newValue, forKey: "ExpandOnHover") } }
     var locked: Bool { get { d.bool(forKey: "Locked") } set { d.set(newValue, forKey: "Locked") } }
+    var countdownLabels: Bool { get { d.bool(forKey: "CountdownLabels") } set { d.set(newValue, forKey: "CountdownLabels") } }
 
     // Anchor point of the collapsed pill: its left/center/right edge (by screen third) and top/bottom edge (by half).
     var position: NSPoint? {
@@ -163,6 +164,13 @@ func until(_ date: Date?) -> String {
     if hours < 1 { return "\(max(1, mins))m" }
     if hours < 24 { return "\(hours)h \(mins % 60)m" }
     return "\(days)d \(hours % 24)h"
+}
+
+func countdown(_ date: Date) -> String {
+    let d = date.timeIntervalSinceNow
+    if d >= 86400 { return "\(Int(d / 86400))d" }
+    if d >= 3600 { return "\(Int(d / 3600))h" }
+    return "\(max(0, Int((d / 60).rounded(.up))))m"
 }
 
 final class ActionItem: NSMenuItem {
@@ -348,12 +356,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let c = colorFor(w.percent)
                 let pct = pctText(w.percent)
                 let startX = x
+                var countdownText: String? = nil
+                if (w.key == "five_hour" || w.key == "seven_day") && st.countdownLabels, let r = w.resets { countdownText = countdown(r) }
                 if island {
-                    let lw = width(w.short, fLabel), pw = width(pct, fPct)
+                    let label = countdownText ?? w.short
+                    let lw = width(label, fLabel), pw = width(pct, fPct)
                     let bw = 34 * s, bh = 5 * s
                     let bx = x + lw + 6 * s, px = bx + bw + 6 * s
                     let frac = CGFloat(max(0, min(1, w.percent / 100)))
-                    ops.append(text(w.short, fLabel, dimColor, x, cy1))
+                    ops.append(text(label, fLabel, dimColor, x, cy1))
                     ops.append {
                         trackColor.setFill()
                         NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: bw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
@@ -373,6 +384,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     x = startX + itemW
                 } else {
+                    if let cd = countdownText {
+                        ops.append(text(cd, fLabel, dimColor, x, h / 2))
+                        x += width(cd, fLabel) + 5 * s
+                    }
                     ops.append(text(pct, fBig, c, x, h / 2))
                     x += width(pct, fBig)
                 }
@@ -552,6 +567,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
             ActionItem("Model-specific weekly limits (when reported)", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
+            .separator(),
+            ActionItem("Countdown labels (time until reset)", checked: st.countdownLabels) { [unowned self] in self.st.countdownLabels.toggle(); self.changed() },
         ]))
 
         menu.addItem(submenu("Size", ["Small", "Medium", "Large"].map { v in
