@@ -23,6 +23,19 @@ jobs:
         with:
           name: ClaudeUsageIsland-mac
           path: mac/dist/ClaudeUsageIsland-mac.zip
+      - name: Smoke test (launch, check it stays up, screenshot)
+        run: |
+          open mac/dist/ClaudeUsageIsland.app
+          sleep 10
+          pgrep -x ClaudeUsageIsland
+          screencapture -x smoke.png || true
+          pkill -x ClaudeUsageIsland || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-screenshot
+          path: smoke.png
+          if-no-files-found: ignore
       - name: Attach to release
         if: github.event_name == 'release'
         env:
