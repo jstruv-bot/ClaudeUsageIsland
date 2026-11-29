@@ -49,7 +49,7 @@ namespace ClaudeUsageIsland
         public string Size = "Medium";         // Small | Medium | Large
         public bool ShowSession = true, ShowWeekly = true, ShowModels = true;
         public int Opacity = 95;
-        public int RefreshSeconds = 120;
+        public int RefreshSeconds = 300;
         public bool ClickThrough = false;
         public bool ExpandOnHover = true;
         public bool CountdownLabels = false;
@@ -84,7 +84,7 @@ namespace ClaudeUsageIsland
                         case "ShowWeekly": if (bool.TryParse(v, out b)) s.ShowWeekly = b; break;
                         case "ShowModels": if (bool.TryParse(v, out b)) s.ShowModels = b; break;
                         case "Opacity": if (int.TryParse(v, out n)) s.Opacity = Math.Max(20, Math.Min(100, n)); break;
-                        case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(30, n); break;
+                        case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(120, n); break;
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
                         case "ExpandOnHover": if (bool.TryParse(v, out b)) s.ExpandOnHover = b; break;
                         case "CountdownLabels": if (bool.TryParse(v, out b)) s.CountdownLabels = b; break;
@@ -148,9 +148,11 @@ namespace ClaudeUsageIsland
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
         }
 
-        public static UsageSnapshot Fetch(out string error)
+        // retryAfterSeconds: -1 unless the server rate-limited us (then the Retry-After value, or 0 if it sent none).
+        public static UsageSnapshot Fetch(out string error, out int retryAfterSeconds)
         {
             error = null;
+            retryAfterSeconds = -1;
             string path = Path.Combine(ConfigDir(), ".credentials.json");
             if (!File.Exists(path)) { error = "Sign in to Claude Code first"; return null; }
 
@@ -169,7 +171,7 @@ namespace ClaudeUsageIsland
             string body;
             try
             {
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.anthropic.com/api/oauth/usage");
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ApiUrl());
                 req.Method = "GET";
                 req.Timeout = 15000;
                 req.Accept = "application/json";
@@ -187,7 +189,11 @@ namespace ClaudeUsageIsland
                 {
                     int code = (int)r.StatusCode;
                     if (code == 401 || code == 403) error = "Login expired - open Claude Code";
-                    else if (code == 429) error = "Rate limited, will retry";
+                    else if (code == 429)
+                    {
+                        error = "Rate limited";
+                        retryAfterSeconds = ParseRetryAfter(r.Headers["Retry-After"]);
+                    }
                     else error = "Usage API error " + code;
                 }
                 else error = "Offline";
@@ -207,6 +213,25 @@ namespace ClaudeUsageIsland
             catch { error = "Unexpected response"; return null; }
             if (snap.Windows.Count == 0) { error = "No limits reported"; return null; }
             return snap;
+        }
+
+        // For testing against a local mock server; only localhost URLs are accepted so the token can't be sent elsewhere.
+        static string ApiUrl()
+        {
+            string o = Environment.GetEnvironmentVariable("CLAUDE_USAGE_ISLAND_API_URL");
+            if (!string.IsNullOrEmpty(o) && (o.StartsWith("http://127.0.0.1:") || o.StartsWith("http://localhost:"))) return o;
+            return "https://api.anthropic.com/api/oauth/usage";
+        }
+
+        static int ParseRetryAfter(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return 0;
+            int secs;
+            if (int.TryParse(v.Trim(), out secs)) return Math.Max(0, secs);
+            DateTime when;
+            if (DateTime.TryParse(v, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out when))
+                return Math.Max(0, (int)(when - DateTime.UtcNow).TotalSeconds);
+            return 0;
         }
 
         static void Add(UsageSnapshot snap, Dictionary<string, object> root, string key, string shortName, string longName)
@@ -275,11 +300,14 @@ namespace ClaudeUsageIsland
         string lastError;
         bool fetching, hovered, dragging;
         int hoverTicks;
+        DateTime blockedUntilUtc = DateTime.MinValue, lastRequestUtc = DateTime.MinValue;
+        int rateLimitStreak;
         float dpi = 1f;
 
         System.Windows.Forms.Timer refreshTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
+        System.Windows.Forms.Timer retryTimer = new System.Windows.Forms.Timer();
         NotifyIcon tray = new NotifyIcon();
         ContextMenuStrip menu = new ContextMenuStrip();
         IntPtr trayIconHandle = IntPtr.Zero;
@@ -304,11 +332,12 @@ namespace ClaudeUsageIsland
             tray.ContextMenuStrip = menu;
             tray.Text = "Claude usage";
             tray.Visible = true;
-            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RefreshNow(); };
+            tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RefreshNow(true); };
             UpdateTray();
 
             refreshTimer.Interval = settings.RefreshSeconds * 1000;
-            refreshTimer.Tick += delegate { RefreshNow(); };
+            refreshTimer.Tick += delegate { RefreshNow(false); };
+            retryTimer.Tick += delegate { retryTimer.Stop(); RefreshNow(false); };
             uiTimer.Interval = 30000;
             uiTimer.Tick += delegate { Render(); KeepOnTop(); };
             hoverTimer.Interval = 120;
@@ -340,7 +369,7 @@ namespace ClaudeUsageIsland
             }
             else if (IsAutostart()) SetAutostart(true); // keeps the registered path current if the exe was moved
             Render();
-            RefreshNow();
+            RefreshNow(false);
             refreshTimer.Start();
             uiTimer.Start();
             hoverTimer.Start();
@@ -355,22 +384,30 @@ namespace ClaudeUsageIsland
         }
 
         // ------------------------------------------------------------ data
-        void RefreshNow()
+        // The usage endpoint is rate-limited per Claude login (shared with Claude Code and other tools), and retrying
+        // while limited keeps it limited. So after a 429 we send nothing until the wait is over, not even on a click.
+        bool RateLimited { get { return DateTime.UtcNow < blockedUntilUtc; } }
+
+        void RefreshNow(bool manual)
         {
-            if (fetching) return;
+            if (fetching || RateLimited) return;
+            if (manual && (DateTime.UtcNow - lastRequestUtc).TotalSeconds < 30) return;
             fetching = true;
+            lastRequestUtc = DateTime.UtcNow;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string err = null;
+                int retryAfter = -1;
                 UsageSnapshot snap = null;
-                try { snap = UsageClient.Fetch(out err); }
+                try { snap = UsageClient.Fetch(out err, out retryAfter); }
                 catch (Exception ex) { err = ex.Message; }
                 try
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
                         fetching = false;
-                        if (snap != null) { snapshot = snap; lastError = null; }
+                        if (snap != null) { snapshot = snap; lastError = null; rateLimitStreak = 0; }
+                        else if (retryAfter >= 0) OnRateLimited(retryAfter);
                         else lastError = err;
                         Render();
                         UpdateTray();
@@ -378,6 +415,19 @@ namespace ClaudeUsageIsland
                 }
                 catch { }
             });
+        }
+
+        void OnRateLimited(int retryAfterSeconds)
+        {
+            rateLimitStreak++;
+            // Without a usable Retry-After, back off 5, 10, 20, 40 min, then hourly.
+            int wait = retryAfterSeconds > 0 ? retryAfterSeconds : 300 << Math.Min(rateLimitStreak - 1, 4);
+            wait = Math.Max(60, Math.Min(3600, wait));
+            blockedUntilUtc = DateTime.UtcNow.AddSeconds(wait);
+            lastError = "Rate limited, retrying at " + blockedUntilUtc.ToLocalTime().ToString("h:mm tt", CultureInfo.CurrentCulture);
+            retryTimer.Stop();
+            retryTimer.Interval = wait * 1000 + 1000;
+            retryTimer.Start();
         }
 
         List<UsageWindow> VisibleWindows()
@@ -686,7 +736,7 @@ namespace ClaudeUsageIsland
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (settings.Locked) { RefreshNow(); return; }
+            if (settings.Locked) { RefreshNow(true); return; }
             Point before = WindowRect().Location;
             dragging = true;
             ReleaseCapture();
@@ -694,7 +744,7 @@ namespace ClaudeUsageIsland
             dragging = false;
             Point after = WindowRect().Location;
             if (Math.Abs(after.X - before.X) + Math.Abs(after.Y - before.Y) > 2) OnDragEnd();
-            else RefreshNow();
+            else RefreshNow(true);
         }
 
         protected override void WndProc(ref Message m)
@@ -799,7 +849,9 @@ namespace ClaudeUsageIsland
                 info.Enabled = false;
                 menu.Items.Add(info);
             }
-            menu.Items.Add(Item("Refresh now", false, delegate { RefreshNow(); }));
+            ToolStripMenuItem refresh = Item("Refresh now", false, delegate { RefreshNow(true); });
+            refresh.Enabled = !RateLimited;
+            menu.Items.Add(refresh);
             menu.Items.Add(new ToolStripSeparator());
 
             menu.Items.Add(Item("Lock position", settings.Locked, delegate { settings.Locked = !settings.Locked; Changed(); }));
@@ -836,7 +888,7 @@ namespace ClaudeUsageIsland
             menu.Items.Add(op);
 
             ToolStripMenuItem every = new ToolStripMenuItem("Refresh every");
-            foreach (int sec in new[] { 60, 120, 300, 600 })
+            foreach (int sec in new[] { 120, 300, 600, 900 })
             {
                 int v = sec;
                 every.DropDownItems.Add(Item((sec / 60) + " min", settings.RefreshSeconds == sec, delegate

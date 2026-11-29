@@ -14,7 +14,7 @@ final class Settings {
         d.register(defaults: [
             "Style": "Island", "Size": "Medium",
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true,
-            "Opacity": 95, "RefreshSeconds": 120,
+            "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
         ])
     }
@@ -25,7 +25,7 @@ final class Settings {
     var showWeekly: Bool { get { d.bool(forKey: "ShowWeekly") } set { d.set(newValue, forKey: "ShowWeekly") } }
     var showModels: Bool { get { d.bool(forKey: "ShowModels") } set { d.set(newValue, forKey: "ShowModels") } }
     var opacity: Int { get { max(20, min(100, d.integer(forKey: "Opacity"))) } set { d.set(newValue, forKey: "Opacity") } }
-    var refreshSeconds: Int { get { max(30, d.integer(forKey: "RefreshSeconds")) } set { d.set(newValue, forKey: "RefreshSeconds") } }
+    var refreshSeconds: Int { get { max(120, d.integer(forKey: "RefreshSeconds")) } set { d.set(newValue, forKey: "RefreshSeconds") } }
     var clickThrough: Bool { get { d.bool(forKey: "ClickThrough") } set { d.set(newValue, forKey: "ClickThrough") } }
     var expandOnHover: Bool { get { d.bool(forKey: "ExpandOnHover") } set { d.set(newValue, forKey: "ExpandOnHover") } }
     var locked: Bool { get { d.bool(forKey: "Locked") } set { d.set(newValue, forKey: "Locked") } }
@@ -95,33 +95,52 @@ enum UsageClient {
         return token
     }
 
-    static func fetch() async -> (Snapshot?, String?) {
-        guard let token = readToken() else { return (nil, "Sign in to Claude Code first") }
-        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!, timeoutInterval: 15)
+    // For testing against a local mock server; only localhost URLs are accepted so the token can't be sent elsewhere.
+    static func apiURL() -> URL {
+        if let o = ProcessInfo.processInfo.environment["CLAUDE_USAGE_ISLAND_API_URL"],
+           o.hasPrefix("http://127.0.0.1:") || o.hasPrefix("http://localhost:"), let u = URL(string: o) { return u }
+        return URL(string: "https://api.anthropic.com/api/oauth/usage")!
+    }
+
+    static func parseRetryAfter(_ v: String?) -> Int {
+        guard let v = v?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return 0 }
+        if let secs = Int(v) { return max(0, secs) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let d = f.date(from: v) { return max(0, Int(d.timeIntervalSinceNow)) }
+        return 0
+    }
+
+    // retryAfter: -1 unless the server rate-limited us (then the Retry-After value, or 0 if it sent none).
+    static func fetch() async -> (Snapshot?, String?, Int) {
+        guard let token = readToken() else { return (nil, "Sign in to Claude Code first", -1) }
+        var req = URLRequest(url: apiURL(), timeoutInterval: 15)
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("claude-usage-island-mac/1.0", forHTTPHeaderField: "User-Agent")
         let data: Data
-        let code: Int
+        let http: HTTPURLResponse?
         do {
             let (d, resp) = try await URLSession.shared.data(for: req)
             data = d
-            code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            http = resp as? HTTPURLResponse
         } catch {
-            return (nil, "Offline")
+            return (nil, "Offline", -1)
         }
-        if code == 401 || code == 403 { return (nil, "Login expired - open Claude Code") }
-        if code == 429 { return (nil, "Rate limited, will retry") }
-        if code != 200 { return (nil, "Usage API error \(code)") }
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return (nil, "Unexpected response") }
+        let code = http?.statusCode ?? 0
+        if code == 401 || code == 403 { return (nil, "Login expired - open Claude Code", -1) }
+        if code == 429 { return (nil, "Rate limited", parseRetryAfter(http?.value(forHTTPHeaderField: "Retry-After"))) }
+        if code != 200 { return (nil, "Usage API error \(code)", -1) }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return (nil, "Unexpected response", -1) }
         var snap = Snapshot(windows: [], fetched: Date())
         add(&snap, root, "five_hour", "5h", "Session (5h)")
         add(&snap, root, "seven_day", "7d", "Weekly")
         add(&snap, root, "seven_day_opus", "Opus", "Weekly Opus")
         add(&snap, root, "seven_day_sonnet", "Sonnet", "Weekly Sonnet")
-        if snap.windows.isEmpty { return (nil, "No limits reported") }
-        return (snap, nil)
+        if snap.windows.isEmpty { return (nil, "No limits reported", -1) }
+        return (snap, nil, -1)
     }
 
     private static func add(_ snap: inout Snapshot, _ root: [String: Any], _ key: String, _ short: String, _ long: String) {
@@ -238,7 +257,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var downMouse = NSPoint.zero
     var downOrigin = NSPoint.zero
 
+    var blockedUntil = Date.distantPast
+    var lastRequest = Date.distantPast
+    var rateLimitStreak = 0
+
     var refreshTimer: Timer?
+    var retryTimer: Timer?
     var uiTimer: Timer?
     var hoverTimer: Timer?
 
@@ -279,7 +303,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
         panel.orderFrontRegardless()
         updateStatusItem()
-        refreshNow()
+        refreshNow(manual: false)
         scheduleRefresh()
         uiTimer = Timer.scheduledTimer(timeInterval: 30, target: self, selector: #selector(uiTick), userInfo: nil, repeats: true)
         hoverTimer = Timer.scheduledTimer(timeInterval: 0.12, target: self, selector: #selector(checkHover), userInfo: nil, repeats: true)
@@ -288,21 +312,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func scheduleRefresh() {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(timeInterval: TimeInterval(st.refreshSeconds), target: self,
-                                            selector: #selector(refreshNow), userInfo: nil, repeats: true)
+                                            selector: #selector(scheduledRefresh), userInfo: nil, repeats: true)
     }
 
     // MARK: data
 
-    @objc func refreshNow() {
-        if fetching { return }
+    // The usage endpoint is rate-limited per Claude login (shared with Claude Code and other tools), and retrying
+    // while limited keeps it limited. So after a 429 we send nothing until the wait is over, not even on a click.
+    var rateLimited: Bool { Date() < blockedUntil }
+
+    @objc func scheduledRefresh() { refreshNow(manual: false) }
+
+    func refreshNow(manual: Bool) {
+        if fetching || rateLimited { return }
+        if manual && Date().timeIntervalSince(lastRequest) < 30 { return }
         fetching = true
+        lastRequest = Date()
         Task {
-            let (snap, err) = await UsageClient.fetch()
+            let (snap, err, retryAfter) = await UsageClient.fetch()
             self.fetching = false
-            if let snap = snap { self.snapshot = snap; self.lastError = nil } else { self.lastError = err }
+            if let snap = snap {
+                self.snapshot = snap
+                self.lastError = nil
+                self.rateLimitStreak = 0
+            } else if retryAfter >= 0 {
+                self.onRateLimited(retryAfter)
+            } else {
+                self.lastError = err
+            }
             self.render()
             self.updateStatusItem()
         }
+    }
+
+    func onRateLimited(_ retryAfter: Int) {
+        rateLimitStreak += 1
+        // Without a usable Retry-After, back off 5, 10, 20, 40 min, then hourly.
+        var wait = retryAfter > 0 ? retryAfter : 300 << min(rateLimitStreak - 1, 4)
+        wait = max(60, min(3600, wait))
+        blockedUntil = Date().addingTimeInterval(TimeInterval(wait))
+        let f = DateFormatter()
+        f.timeStyle = .short
+        lastError = "Rate limited, retrying at " + f.string(from: blockedUntil)
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(timeInterval: TimeInterval(wait + 1), target: self,
+                                          selector: #selector(scheduledRefresh), userInfo: nil, repeats: false)
     }
 
     @objc func uiTick() {
@@ -495,7 +549,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             st.position = anchorOf(r, screen(for: NSPoint(x: r.midX, y: r.midY)).visibleFrame)
             render()
         } else {
-            refreshNow()
+            refreshNow(manual: true)
         }
         mouseMoved = false
     }
@@ -558,7 +612,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             status = lastError ?? "Loading usage..."
         }
         menu.addItem(NSMenuItem(title: status, action: nil, keyEquivalent: ""))
-        menu.addItem(ActionItem("Refresh now") { [unowned self] in self.refreshNow() })
+        if rateLimited {
+            menu.addItem(NSMenuItem(title: "Refresh now", action: nil, keyEquivalent: ""))
+        } else {
+            menu.addItem(ActionItem("Refresh now") { [unowned self] in self.refreshNow(manual: true) })
+        }
         menu.addItem(.separator())
 
         menu.addItem(ActionItem("Lock position", checked: st.locked) { [unowned self] in self.st.locked.toggle() })
@@ -586,7 +644,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("\(v)%", checked: st.opacity == v) { [unowned self] in self.st.opacity = v; self.changed() }
         }))
 
-        menu.addItem(submenu("Refresh every", [60, 120, 300, 600].map { v in
+        menu.addItem(submenu("Refresh every", [120, 300, 600, 900].map { v in
             ActionItem("\(v / 60) min", checked: st.refreshSeconds == v) { [unowned self] in
                 self.st.refreshSeconds = v
                 self.scheduleRefresh()

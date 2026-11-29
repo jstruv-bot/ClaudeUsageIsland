@@ -58,8 +58,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
   - Left mouse-down uses the `WM_NCLBUTTONDOWN/HTCAPTION` trick to drag (skipped when `Locked`). Releasing without moving counts as a click, which refreshes. Releasing after a move calls `OnDragEnd()`, which saves the anchor point.
   - Right click (`WM_CONTEXTMENU`) opens the menu.
   - Double-click on the caption is swallowed, so it can't maximize.
+- **Rate limiting:** `/api/oauth/usage` is rate-limited per Claude login (shared with Claude Code and other tools). Retrying while limited keeps the login limited, sometimes for an hour or more (see anthropics/claude-code#31637 and similar reports).
+  - **After a 429:** `OnRateLimited` blocks all requests (timer, clicks, menu) until `blockedUntilUtc`. That's `Retry-After` if the server sent one above 0, else 5 → 10 → 20 → 40 → 60 min, always clamped to 1–60 min. A one-shot `retryTimer` fires the retry. A success resets the streak.
+  - **Manual refreshes** (pill click, tray click, menu) are ignored within 30 s of the last request.
+  - **Test hook:** setting the env var `CLAUDE_USAGE_ISLAND_API_URL` (localhost only) points the app at a mock server.
+  - **Verified on Windows** with a TCP mock: one 429 with `Retry-After: 70`, 4 clicks during the wait sent nothing, the retry came at +71 s and the pill recovered. The Mac version does the same; CI checks it with `mac/test/mock_usage.py`.
 - **Timers:**
-  - Refresh: `RefreshSeconds`, default 120.
+  - Refresh: `RefreshSeconds`, default 300, minimum 120 (options 2/5/10/15 min). It used to allow 1 min, which tripped the rate limit.
   - UI: 30 s. It re-renders the countdowns and reasserts topmost.
   - Hover: polls every 120 ms and expands after 2 ticks.
 - **Fetching** runs on a ThreadPool thread and marshals back with `BeginInvoke`.

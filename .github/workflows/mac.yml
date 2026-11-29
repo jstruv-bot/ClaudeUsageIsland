@@ -30,11 +30,35 @@ jobs:
           pgrep -x ClaudeUsageIsland
           screencapture -x smoke.png || true
           pkill -x ClaudeUsageIsland || true
+      - name: Rate-limit test (429 + Retry-After against a local mock)
+        run: |
+          mkdir -p ~/.claude
+          echo '{"claudeAiOauth":{"accessToken":"ci-dummy-token"}}' > ~/.claude/.credentials.json
+          python3 mac/test/mock_usage.py 70 mock.log &
+          sleep 2
+          CLAUDE_USAGE_ISLAND_API_URL=http://127.0.0.1:8765/api/oauth/usage \
+            mac/dist/ClaudeUsageIsland.app/Contents/MacOS/ClaudeUsageIsland &
+          sleep 6
+          screencapture -x ratelimited.png || true
+          sleep 75
+          screencapture -x recovered.png || true
+          pkill -x ClaudeUsageIsland || true
+          cat mock.log
+          python3 - <<'EOF'
+          lines = [l.split() for l in open("mock.log")]
+          assert [s for _, s in lines] == ["429", "200"], f"expected one 429 then one 200, got {lines}"
+          gap = float(lines[1][0]) - float(lines[0][0])
+          assert gap >= 70, f"retried after {gap:.1f}s, before Retry-After (70s)"
+          print(f"OK: retried once, {gap:.1f}s after the 429")
+          EOF
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: smoke-screenshot
-          path: smoke.png
+          path: |
+            smoke.png
+            ratelimited.png
+            recovered.png
           if-no-files-found: ignore
       - name: Attach to release
         if: github.event_name == 'release'
