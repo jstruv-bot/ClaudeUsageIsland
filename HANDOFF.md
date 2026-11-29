@@ -65,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - **Fetching** runs on a ThreadPool thread and marshals back with `BeginInvoke`.
 - **Tray:** `NotifyIcon` with a dynamically drawn ring showing session %. Its old HICON is destroyed with `DestroyIcon`. It shares the same `ContextMenuStrip`, which is rebuilt on every `Opening`.
 - **Settings:** `%APPDATA%\ClaudeUsageIsland\settings.ini` (key=value). Keys: PosX, PosY (only written once the pill has been dragged), Locked, CountdownLabels (replace the 5h/7d labels with time-to-reset: `4h`, `52m`, `2d`; rounded down), Style (Island|Number), Size, ShowSession, ShowWeekly, ShowModels, Opacity, RefreshSeconds, ClickThrough, ExpandOnHover.
-- **Autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ClaudeUsageIsland`.
+- **Autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ClaudeUsageIsland`. It's on by default: on the first run (`AutostartConfigured` not yet set), `OnShown` registers it and saves `AutostartConfigured=True`. After that, the user's menu choice is respected. While autostart is on, every launch rewrites the value with the current exe path, so moving the exe doesn't break it. On the Mac, the first launch calls `SMAppService.mainApp.register()` (13+) behind the same flag in UserDefaults.
 - **Single instance:** a named mutex, `ClaudeUsageIsland_SingleInstance`.
 - **Colors:** green < 50%, amber 50–79%, red ≥ 80%. Accent is #D97757 and the background is near-black at 236 alpha.
 

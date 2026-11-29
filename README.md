@@ -54,7 +54,7 @@ Menu options:
 - **Opacity**
 - **Refresh every**: 1 / 2 / 5 / 10 minutes
 - **Click-through**: mouse clicks pass through the pill (use the tray or menu bar icon for the menu)
-- **Start with Windows** / **Open at Login** (Mac, macOS 13 or later)
+- **Start with Windows** / **Open at Login** (Mac, macOS 13 or later): on by default. Turn it off once and it stays off.
 
 The tray / menu bar icon shows a ring for your session usage (on Mac, with the percentage next to it), and its tooltip lists both limits with reset times.
 

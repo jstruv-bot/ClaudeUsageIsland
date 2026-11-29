@@ -30,6 +30,7 @@ final class Settings {
     var expandOnHover: Bool { get { d.bool(forKey: "ExpandOnHover") } set { d.set(newValue, forKey: "ExpandOnHover") } }
     var locked: Bool { get { d.bool(forKey: "Locked") } set { d.set(newValue, forKey: "Locked") } }
     var countdownLabels: Bool { get { d.bool(forKey: "CountdownLabels") } set { d.set(newValue, forKey: "CountdownLabels") } }
+    var autostartConfigured: Bool { get { d.bool(forKey: "AutostartConfigured") } set { d.set(newValue, forKey: "AutostartConfigured") } }
 
     // Anchor point of the collapsed pill: its left/center/right edge (by screen third) and top/bottom edge (by half).
     var position: NSPoint? {
@@ -245,6 +246,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
         if !others.isEmpty { NSApp.terminate(nil); return }
+
+        // Open at Login is on by default; after the first run, respect whatever the user chose.
+        if !st.autostartConfigured {
+            if #available(macOS 13.0, *) { try? SMAppService.mainApp.register() }
+            st.autostartConfigured = true
+        }
 
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

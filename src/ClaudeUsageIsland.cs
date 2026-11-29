@@ -53,6 +53,7 @@ namespace ClaudeUsageIsland
         public bool ClickThrough = false;
         public bool ExpandOnHover = true;
         public bool CountdownLabels = false;
+        public bool AutostartConfigured = false;
 
         public static string Dir
         {
@@ -87,6 +88,7 @@ namespace ClaudeUsageIsland
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
                         case "ExpandOnHover": if (bool.TryParse(v, out b)) s.ExpandOnHover = b; break;
                         case "CountdownLabels": if (bool.TryParse(v, out b)) s.CountdownLabels = b; break;
+                        case "AutostartConfigured": if (bool.TryParse(v, out b)) s.AutostartConfigured = b; break;
                     }
                 }
             }
@@ -116,6 +118,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("ClickThrough=" + ClickThrough);
                 sb.AppendLine("ExpandOnHover=" + ExpandOnHover);
                 sb.AppendLine("CountdownLabels=" + CountdownLabels);
+                sb.AppendLine("AutostartConfigured=" + AutostartConfigured);
                 File.WriteAllText(FilePath, sb.ToString());
             }
             catch { }
@@ -328,6 +331,14 @@ namespace ClaudeUsageIsland
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            // Start with Windows is on by default; after the first run, respect whatever the user chose.
+            if (!settings.AutostartConfigured)
+            {
+                SetAutostart(true);
+                settings.AutostartConfigured = true;
+                settings.Save();
+            }
+            else if (IsAutostart()) SetAutostart(true); // keeps the registered path current if the exe was moved
             Render();
             RefreshNow();
             refreshTimer.Start();
