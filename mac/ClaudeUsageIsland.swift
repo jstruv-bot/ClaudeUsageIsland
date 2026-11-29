@@ -1015,12 +1015,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startWorkerFetch(generation: UInt64, localOnlyFp: String?, skipExpiryCheck: Bool) {
         inFlightTask?.cancel()
-        inFlightTask = Task.detached(priority: .utility) { [weak self] in
+        inFlightTask = Task(priority: .utility) { [weak self] in
             let outcome = await UsageClient.fetch(generation: generation, localOnlyFp: localOnlyFp, skipExpiryCheck: skipExpiryCheck)
-            await MainActor.run {
-                guard let self = self, !self.state.shuttingDown else { return }
-                self.applyEffects(UsageStateMachine.onFetchCompleted(&self.state, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
-            }
+            guard let self = self, !self.state.shuttingDown else { return }
+            self.applyEffects(UsageStateMachine.onFetchCompleted(&self.state, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
         }
     }
 
