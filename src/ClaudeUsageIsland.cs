@@ -187,6 +187,7 @@ namespace ClaudeUsageIsland
         public string ErrorMessage;
         public string ErrorBadge;
         public int ConsecutiveFailures;
+        public int RateLimitStreak;
         public long NextGeneration;
         public long InFlightGeneration;
         public DateTime? NextFetchUtc;
@@ -420,6 +421,7 @@ namespace ClaudeUsageIsland
                 s.ErrorMessage = null;
                 s.ErrorBadge = null;
                 s.ConsecutiveFailures = 0;
+                s.RateLimitStreak = 0;
                 s.RetryAfterUtc = null;
                 s.LastSuccessUtc = nowUtc;
                 s.LastCredFingerprint = outcome.CredFingerprint;
@@ -439,6 +441,7 @@ namespace ClaudeUsageIsland
                 s.ErrorMessage = "Sign in to Claude Code first";
                 s.ErrorBadge = "Sign in";
                 s.ConsecutiveFailures = 0;
+                s.RateLimitStreak = 0;
                 s.RetryAfterUtc = null;
                 s.LastCredFingerprint = null;
                 s.LastCredMtimeUtc = null;
@@ -470,10 +473,10 @@ namespace ClaudeUsageIsland
             if (outcome.ErrorKind == UsageErrorKind.RateLimited)
             {
                 s.Phase = UsagePhase.RateLimited;
-                s.ConsecutiveFailures++;
+                s.RateLimitStreak++;
                 s.ErrorKind = UsageErrorKind.RateLimited;
                 DateTime floorUtc;
-                double waitSec = NextRateLimitWaitSeconds(s.ConsecutiveFailures, outcome.RetryAfterUtc, nowUtc, out floorUtc);
+                double waitSec = NextRateLimitWaitSeconds(s.RateLimitStreak, outcome.RetryAfterUtc, nowUtc, out floorUtc);
                 DateTime next = nowUtc.AddSeconds(waitSec);
                 s.RetryAfterUtc = floorUtc;
                 s.NextFetchUtc = next;

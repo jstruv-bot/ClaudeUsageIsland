@@ -44,21 +44,23 @@ You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 | Click the pill | Refresh now |
 | Right-click the pill (Mac: also Control-click) | Menu |
 | Tray icon (Windows) / menu bar icon (Mac) | Menu, plus your session usage at a glance |
-| Hover | Show reset times (if *Style → Expand on hover* is on) |
+| Hover | Show reset times (when *Style → Expand on hover* is on; 5h shows reset clock time, 7d shows time remaining) |
 
 Menu options:
 - **Lock position**: stops the pill from being dragged
 - **Style**: Island (labels + bars) or Number only, and Expand on hover
-- **Show**: choose which limits appear, and **Countdown labels**: replace `5h` / `7d` with the time left until each limit resets (e.g. `4h`, `2d`)
+- **Show**: choose which limits appear, and **Countdown labels**: replace `5h` with its reset clock time (e.g. `2:00 AM`) and `7d` with time left until reset (e.g. `2d`)
 - **Size**: Small / Medium / Large
 - **Opacity**
-- **Refresh every**: 1 / 2 / 5 / 10 minutes
+- **Refresh every**: 2 / 5 / 10 / 15 minutes (default 5)
 - **Click-through**: mouse clicks pass through the pill (use the tray or menu bar icon for the menu)
 - **Start with Windows** / **Open at Login** (Mac, macOS 13 or later): on by default. Turn it off once and it stays off.
 
-The tray / menu bar icon shows a ring for your session usage (on Mac, with the percentage next to it), and its tooltip lists both limits with reset times.
+The tray / menu bar icon shows a ring for your session usage (on Mac, with the percentage next to it) with a small amber badge dot when showing stale data, and its tooltip lists both limits with reset times.
 
-If the numbers can't be updated, the last values stay on screen with the reason in amber, e.g. *Offline* or *Login expired*. Claude Code's login token lasts a few hours and is renewed when you use Claude Code, so opening Claude Code fixes *Login expired*.
+If the numbers can't be updated, the last values stay on screen with the reason in amber, e.g. *Offline* or *Login expired*.
+
+Anthropic rate-limits the usage endpoint per Claude login, shared with Claude Code and any other usage tools you run. If it answers *Rate limited*, the app sends nothing until the time the server asks for (or 5 min, then 10, 20, 40, up to an hour), then retries on its own. The menu shows when. Clicks and *Refresh now* are paused during that wait, because retrying early keeps the limit in place. Claude Code's login token lasts a few hours and is renewed when you use Claude Code, so opening Claude Code fixes *Login expired*.
 
 ## How it works
 

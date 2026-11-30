@@ -109,6 +109,7 @@ struct UsageState {
     var errorMessage: String? = nil
     var errorBadge: String? = nil
     var consecutiveFailures: Int = 0
+    var rateLimitStreak: Int = 0
     var nextGeneration: UInt64 = 0
     var inFlightGeneration: UInt64 = 0
     var nextFetchUtc: Date? = nil
@@ -310,6 +311,7 @@ enum UsageStateMachine {
             s.errorMessage = nil
             s.errorBadge = nil
             s.consecutiveFailures = 0
+            s.rateLimitStreak = 0
             s.retryAfterUtc = nil
             s.lastSuccessUtc = nowUtc
             s.lastCredFingerprint = outcome.credFingerprint
@@ -329,6 +331,7 @@ enum UsageStateMachine {
             s.errorMessage = "Sign in to Claude Code first"
             s.errorBadge = "Sign in"
             s.consecutiveFailures = 0
+            s.rateLimitStreak = 0
             s.retryAfterUtc = nil
             s.lastCredFingerprint = nil
             s.lastCredMtimeUtc = nil
@@ -356,9 +359,9 @@ enum UsageStateMachine {
 
         case .rateLimited:
             s.phase = .rateLimited
-            s.consecutiveFailures += 1
+            s.rateLimitStreak += 1
             s.errorKind = .rateLimited
-            let (waitSec, floorUtc) = nextRateLimitWaitSeconds(failures: s.consecutiveFailures, retryAfterUtc: outcome.retryAfterUtc, nowUtc: nowUtc)
+            let (waitSec, floorUtc) = nextRateLimitWaitSeconds(failures: s.rateLimitStreak, retryAfterUtc: outcome.retryAfterUtc, nowUtc: nowUtc)
             let next = nowUtc.addingTimeInterval(waitSec)
             s.retryAfterUtc = floorUtc
             s.nextFetchUtc = next
@@ -891,6 +894,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hoverTimer: Timer?
     var credDebounceTimer: Timer?
     var dirSource: DispatchSourceFileSystemObject?
+    var fileSource: DispatchSourceFileSystemObject?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
@@ -983,6 +987,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.credDebounceTimer = nil
+                self.ensureFileWatcher()
                 self.applyEffects(UsageStateMachine.onCredentialsChanged(&self.state, nowUtc: Date()))
             }
         }
@@ -990,27 +995,58 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         credDebounceTimer = t
     }
 
-    private func ensureCredWatcher() {
-        guard !state.shuttingDown, dirSource == nil else { return }
-        let dir = UsageClient.configDir()
-        let fd = open(dir, O_EVTONLY)
+    private func ensureFileWatcher() {
+        guard !state.shuttingDown, fileSource == nil else { return }
+        let filePath = UsageClient.configDir() + "/.credentials.json"
+        let fd = open(filePath, O_EVTONLY)
         guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
-        src.setEventHandler { [weak self] in
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .extend], queue: .main)
+        src.setEventHandler { [weak self, weak src] in
+            let flags = src?.data ?? []
             Task { @MainActor [weak self] in
-                self?.scheduleCredDebounce()
+                guard let self = self else { return }
+                if flags.contains(.delete) || flags.contains(.rename) {
+                    self.fileSource?.cancel()
+                    self.fileSource = nil
+                }
+                self.scheduleCredDebounce()
             }
         }
         src.setCancelHandler {
             close(fd)
         }
         src.resume()
-        dirSource = src
+        fileSource = src
+    }
+
+    private func ensureCredWatcher() {
+        guard !state.shuttingDown else { return }
+        if dirSource == nil {
+            let dir = UsageClient.configDir()
+            let fd = open(dir, O_EVTONLY)
+            if fd >= 0 {
+                let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
+                src.setEventHandler { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.ensureFileWatcher()
+                        self?.scheduleCredDebounce()
+                    }
+                }
+                src.setCancelHandler {
+                    close(fd)
+                }
+                src.resume()
+                dirSource = src
+            }
+        }
+        ensureFileWatcher()
     }
 
     private func stopCredWatcher() {
         dirSource?.cancel()
         dirSource = nil
+        fileSource?.cancel()
+        fileSource = nil
     }
 
     private func startWorkerFetch(generation: UInt64, localOnlyFp: String?, skipExpiryCheck: Bool) {
