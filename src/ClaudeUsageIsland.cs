@@ -141,6 +141,61 @@ namespace ClaudeUsageIsland
         public DateTime FetchedUtc;
     }
 
+    // Last good numbers, so the pill has something to show after a reboot while the login is still expired.
+    // Holds only percentages and reset times, never the token.
+    static class SnapshotCache
+    {
+        static string FilePath { get { return Path.Combine(Settings.Dir, "last-usage.txt"); } }
+
+        public static void Save(UsageSnapshot snap)
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("Fetched=" + snap.FetchedUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+                foreach (UsageWindow w in snap.Windows)
+                {
+                    sb.AppendLine(string.Join("|", new string[] {
+                        w.Key, w.Short, w.Long,
+                        w.Percent.ToString("R", CultureInfo.InvariantCulture),
+                        w.ResetsUtc.HasValue ? w.ResetsUtc.Value.Ticks.ToString(CultureInfo.InvariantCulture) : "" }));
+                }
+                File.WriteAllText(FilePath, sb.ToString());
+            }
+            catch { }
+        }
+
+        public static UsageSnapshot Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                UsageSnapshot snap = new UsageSnapshot();
+                long ticks;
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    if (line.StartsWith("Fetched="))
+                    {
+                        if (long.TryParse(line.Substring(8), NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks))
+                            snap.FetchedUtc = new DateTime(ticks, DateTimeKind.Utc);
+                        continue;
+                    }
+                    string[] p = line.Split('|');
+                    if (p.Length != 5) continue;
+                    UsageWindow w = new UsageWindow();
+                    w.Key = p[0]; w.Short = p[1]; w.Long = p[2];
+                    if (!double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out w.Percent)) continue;
+                    if (long.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks))
+                        w.ResetsUtc = new DateTime(ticks, DateTimeKind.Utc);
+                    snap.Windows.Add(w);
+                }
+                return snap.Windows.Count > 0 && snap.FetchedUtc != DateTime.MinValue ? snap : null;
+            }
+            catch { return null; }
+        }
+    }
+
     // ------------------------------------------------------------------ state machine
     enum UsagePhase
     {
@@ -912,6 +967,7 @@ namespace ClaudeUsageIsland
             Location = new Point(-2000, -2000);
 
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96f;
+            state.Snapshot = SnapshotCache.Load();
 
             menu.Items.Add("Loading...");
             menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
@@ -1121,7 +1177,10 @@ namespace ClaudeUsageIsland
                 PostToUi(delegate
                 {
                     if (!state.ShuttingDown && !IsDisposed)
+                    {
                         ApplyEffects(UsageStateMachine.OnFetchCompleted(state, DateTime.UtcNow, settings.RefreshSeconds, outcome));
+                        if (outcome.Success && outcome.Snapshot != null && state.Snapshot == outcome.Snapshot) SnapshotCache.Save(outcome.Snapshot);
+                    }
                 });
             });
         }
@@ -1258,7 +1317,12 @@ namespace ClaudeUsageIsland
             float s = UiScale;
             List<UsageWindow> wins = VisibleWindows();
             bool island = expanded || settings.Style == "Island";
-            bool stale = state.Snapshot != null && state.ErrorBadge != null;
+            // While the login is expired (e.g. after a reboot, until Claude Code/OpenCode renews it), show the last
+            // numbers dimmed with no badge; the menu and tray tooltip still say why.
+            bool quiet = state.Phase == UsagePhase.AuthExpired && state.Snapshot != null;
+            bool stale = state.Snapshot != null && state.ErrorBadge != null && !quiet;
+            int alpha = quiet ? 115 : 255;
+            Color dim = Color.FromArgb(alpha, DimColor), track = Color.FromArgb(alpha, TrackColor);
 
             using (Font fLabel = new Font("Segoe UI", 11f * s, FontStyle.Regular, GraphicsUnit.Pixel))
             using (Font fPct = new Font("Segoe UI Semibold", 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -1293,11 +1357,14 @@ namespace ClaudeUsageIsland
                     for (int i = 0; i < wins.Count; i++)
                     {
                         UsageWindow w = wins[i];
-                        Color c = ColorFor(w.Percent);
-                        string pct = Pct(w.Percent);
+                        // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
+                        bool wasReset = w.ResetsUtc.HasValue && w.ResetsUtc.Value <= DateTime.UtcNow;
+                        double percent = wasReset ? 0 : w.Percent;
+                        Color c = Color.FromArgb(alpha, ColorFor(percent));
+                        string pct = Pct(percent);
                         float startX = x;
                         string countdown = null;
-                        if (settings.CountdownLabels && w.ResetsUtc.HasValue)
+                        if (settings.CountdownLabels && w.ResetsUtc.HasValue && !wasReset)
                         {
                             if (w.Key == "five_hour") countdown = ResetTime(w.ResetsUtc.Value);
                             else if (w.Key == "seven_day") countdown = Countdown(w.ResetsUtc.Value);
@@ -1310,12 +1377,12 @@ namespace ClaudeUsageIsland
                             float pw = g.MeasureString(pct, fPct, PointF.Empty, sf).Width;
                             float lx = x, bx = x + lw + 6f * s, px = bx + bw + 6f * s;
                             float rowW = px + pw - x;
-                            double frac = Math.Max(0, Math.Min(1, w.Percent / 100.0));
+                            double frac = Math.Max(0, Math.Min(1, percent / 100.0));
                             ops.Add(delegate(Graphics gg)
                             {
-                                using (SolidBrush b = new SolidBrush(DimColor)) gg.DrawString(label, fLabel, b, new RectangleF(lx, cy1 - 10f * s, lw + 4, 20f * s), sf);
+                                using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(label, fLabel, b, new RectangleF(lx, cy1 - 10f * s, lw + 4, 20f * s), sf);
                                 using (GraphicsPath tp = Rounded(new RectangleF(bx, cy1 - bh / 2, bw, bh), bh / 2))
-                                using (SolidBrush tb = new SolidBrush(TrackColor)) gg.FillPath(tb, tp);
+                                using (SolidBrush tb = new SolidBrush(track)) gg.FillPath(tb, tp);
                                 if (frac > 0)
                                 {
                                     float fw = Math.Max(bh, (float)(bw * frac));
@@ -1334,7 +1401,7 @@ namespace ClaudeUsageIsland
                                 if (w.Key != "five_hour" && w.Key != "seven_day") sub = w.Long.Replace("Weekly ", "") + " - " + sub;
                                 float sw = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
                                 float sx = x;
-                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(DimColor)) gg.DrawString(sub, fSmall, b, new RectangleF(sx, cy2 - 8f * s, sw + 4, 16f * s), sf); });
+                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(sub, fSmall, b, new RectangleF(sx, cy2 - 8f * s, sw + 4, 16f * s), sf); });
                                 itemW = Math.Max(itemW, sw);
                             }
                             x = startX + itemW;
@@ -1346,7 +1413,7 @@ namespace ClaudeUsageIsland
                             {
                                 float cw = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
                                 float cx = x;
-                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(DimColor)) gg.DrawString(countdown, fLabel, b, new RectangleF(cx, 0, cw + 4, hh), sf); });
+                                ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(countdown, fLabel, b, new RectangleF(cx, 0, cw + 4, hh), sf); });
                                 x += cw + 5f * s;
                             }
                             float pw = g.MeasureString(pct, fBig, PointF.Empty, sf).Width;

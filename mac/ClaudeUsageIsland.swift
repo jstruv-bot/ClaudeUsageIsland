@@ -66,6 +66,34 @@ struct Snapshot {
     var fetched: Date
 }
 
+// Last good numbers, so the pill has something to show after a restart while the login is still expired.
+// Holds only percentages and reset times, never the token.
+enum SnapshotCache {
+    private static let key = "LastUsage"
+
+    static func save(_ snap: Snapshot) {
+        let wins: [[String: Any]] = snap.windows.map { w in
+            var d: [String: Any] = ["key": w.key, "short": w.short, "long": w.long, "percent": w.percent]
+            if let r = w.resets { d["resets"] = r.timeIntervalSince1970 }
+            return d
+        }
+        UserDefaults.standard.set(["fetched": snap.fetched.timeIntervalSince1970, "windows": wins], forKey: key)
+    }
+
+    static func load() -> Snapshot? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key),
+              let fetched = d["fetched"] as? Double,
+              let raw = d["windows"] as? [[String: Any]] else { return nil }
+        let wins: [UsageWindow] = raw.compactMap { w in
+            guard let k = w["key"] as? String, let sh = w["short"] as? String, let lo = w["long"] as? String,
+                  let p = w["percent"] as? Double else { return nil }
+            let r = (w["resets"] as? Double).map { Date(timeIntervalSince1970: $0) }
+            return UsageWindow(key: k, short: sh, long: lo, percent: p, resets: r)
+        }
+        return wins.isEmpty ? nil : Snapshot(windows: wins, fetched: Date(timeIntervalSince1970: fetched))
+    }
+}
+
 // MARK: - State Machine
 
 enum UsagePhase {
@@ -907,6 +935,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             st.autostartConfigured = true
         }
 
+        state.snapshot = SnapshotCache.load()
+
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -1000,7 +1030,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let filePath = UsageClient.configDir() + "/.credentials.json"
         let fd = open(filePath, O_EVTONLY)
         guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .extend], queue: .main)
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
         src.setEventHandler { [weak self, weak src] in
             let flags = src?.data ?? []
             Task { @MainActor [weak self] in
@@ -1055,6 +1085,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let outcome = await UsageClient.fetch(generation: generation, localOnlyFp: localOnlyFp, skipExpiryCheck: skipExpiryCheck)
             guard let self = self, !self.state.shuttingDown else { return }
             self.applyEffects(UsageStateMachine.onFetchCompleted(&self.state, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
+            if outcome.success, let snap = outcome.snapshot, self.state.snapshot?.fetched == snap.fetched { SnapshotCache.save(snap) }
         }
     }
 
@@ -1104,7 +1135,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = scale
         let wins = visibleWindows()
         let island = expanded || st.style == "Island"
-        let stale = state.snapshot != nil && state.errorBadge != nil
+        // While the login is expired (e.g. after a restart, until Claude Code/OpenCode renews it), show the last
+        // numbers dimmed with no badge; the menu and menu bar tooltip still say why.
+        let quiet = state.phase == .authExpired && state.snapshot != nil
+        let stale = state.snapshot != nil && state.errorBadge != nil && !quiet
+        let alpha: CGFloat = quiet ? 115 / 255 : 1
+        let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
 
         let fLabel = NSFont.systemFont(ofSize: 11 * s)
         let fPct = NSFont.systemFont(ofSize: 12.5 * s, weight: .semibold)
@@ -1135,11 +1171,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let gap: CGFloat = (island ? 14 : 12) * s
             for (i, w) in wins.enumerated() {
-                let c = colorFor(w.percent)
-                let pct = pctText(w.percent)
+                // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
+                let wasReset = w.resets.map { $0.timeIntervalSinceNow <= 0 } ?? false
+                let percent = wasReset ? 0 : w.percent
+                let c = colorFor(percent).withAlphaComponent(alpha)
+                let pct = pctText(percent)
                 let startX = x
                 var countdownText: String? = nil
-                if st.countdownLabels, let r = w.resets {
+                if st.countdownLabels, !wasReset, let r = w.resets {
                     if w.key == "five_hour" { countdownText = resetTime(r) }
                     else if w.key == "seven_day" { countdownText = countdown(r) }
                 }
@@ -1148,10 +1187,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let lw = width(label, fLabel), pw = width(pct, fPct)
                     let bw = 34 * s, bh = 5 * s
                     let bx = x + lw + 6 * s, px = bx + bw + 6 * s
-                    let frac = CGFloat(max(0, min(1, w.percent / 100)))
-                    ops.append(text(label, fLabel, dimColor, x, cy1))
+                    let frac = CGFloat(max(0, min(1, percent / 100)))
+                    ops.append(text(label, fLabel, dim, x, cy1))
                     ops.append {
-                        trackColor.setFill()
+                        track.setFill()
                         NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: bw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
                         if frac > 0 {
                             c.setFill()
@@ -1173,13 +1212,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             sub = w.long
                         }
                         if w.key != "five_hour" && w.key != "seven_day" { sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub }
-                        ops.append(text(sub, fSmall, dimColor, x, cy2))
+                        ops.append(text(sub, fSmall, dim, x, cy2))
                         itemW = max(itemW, width(sub, fSmall))
                     }
                     x = startX + itemW
                 } else {
                     if let cd = countdownText {
-                        ops.append(text(cd, fLabel, dimColor, x, h / 2))
+                        ops.append(text(cd, fLabel, dim, x, h / 2))
                         x += width(cd, fLabel) + 5 * s
                     }
                     ops.append(text(pct, fBig, c, x, h / 2))
