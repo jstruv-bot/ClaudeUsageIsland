@@ -3,14 +3,16 @@
 **Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
 
 ## Current state
-- **Branch:** `quiet-expired` (pushed, CI green), 1 commit ahead of `main`. It hasn't been merged or released; the user says "push" to merge and release. Latest release: v1.3.1. The mac `Info.plist` version is still 1.3.1; bump it to 1.3.2 when releasing.
-- **Branch contents:** the last good numbers are cached (Windows `%APPDATA%\ClaudeUsageIsland\last-usage.txt`, Mac UserDefaults `LastUsage`; percentages and reset times only). While the phase is `AuthExpired`, the pill shows them dimmed (alpha 115) with no badge. A window whose reset time has passed shows 0%. It also includes another session's reviewed Mac change: the credentials file watcher no longer listens for `.attrib`, which avoids a read → atime → event loop.
-- **Windows build:** `dist\ClaudeUsageIsland.exe` is this build, running on the user's machine with startup on.
-- **Mac:** CI only (no Mac here). Verified: compiles with no warnings, smoke launch, 429/Retry-After mock test, expired-login cached render. Never run on a real Mac with a real login.
+- **Branch:** `main`, merged from `quiet-expired` and released as **v1.3.2** (`mac/Info.plist` bumped to `1.3.2`).
+- **Release contents (`v1.3.2`):**
+  - Last good numbers are cached (Windows `%APPDATA%\ClaudeUsageIsland\last-usage.txt`, Mac UserDefaults `LastUsage`; percentages and reset times only). While `AuthExpired`, the pill shows them dimmed (alpha 115) with no badge; windows whose reset time has passed show `0%`.
+  - macOS credentials file watcher no longer listens for `.attrib` (avoids read → atime → event loop).
+  - **Show → Hide when limits reached** (`HideWhenLimitReached`, off by default): hides the floating pill when any shown limit is at `>= 100%` (not yet reset) and reappears 1 s after the earliest blocking reset time (keeping the tray/menu bar icon visible).
+- **Windows build:** `dist\ClaudeUsageIsland.exe` is built from this commit.
+- **Mac:** CI only (no Mac here). Verified: compiles with zero warnings, smoke launch, 429/Retry-After mock test, expired-login cached render. Never run on a real Mac with a real login.
 
 ## Next steps
-1. When the user approves: merge `quiet-expired` → `main`, bump the mac version, `gh release create v1.3.2 dist\ClaudeUsageIsland.exe --notes-file <utf8 file>`. CI attaches the mac zip.
-2. Untested: multi-monitor, click-through, most menu items by real clicks, and Mac drag/hover/menus/Open at Login on real hardware.
+1. Untested: multi-monitor, click-through, most menu items by real clicks, and Mac drag/hover/menus/Open at Login on real hardware.
 
 ## Open questions for the user
 - None pending.
@@ -46,7 +48,7 @@ Local test scripts (not in repo): `%LOCALAPPDATA%\Temp\opencode\island.ps1` (scr
 `src/ClaudeUsageIsland.cs`, `mac/ClaudeUsageIsland.swift`, `mac/build.sh`, `mac/Info.plist`, `mac/test/mock_usage.py`, `.github/workflows/mac.yml`, `build.ps1`, `README.md`.
 
 ## Log
-- **2026-12-01, agy/Hydrogen:** Added `Show → Hide when limits reached` (`HideWhenLimitReached` setting, off by default) on both Windows (`SetWindowPos` `SWP_HIDEWINDOW`/`SWP_SHOWWINDOW` + `resetUiTimer`) and macOS (`NSPanel.orderOut`/`orderFrontRegardless` + `resetUiTimer`), plus `EffectivePercent` reset handling in the tray/status bar.
+- **2026-12-01, agy/Hydrogen:** Added `Show → Hide when limits reached` (`HideWhenLimitReached` setting, off by default) on both Windows (`SetWindowPos` `SWP_HIDEWINDOW`/`SWP_SHOWWINDOW` + `resetUiTimer`) and macOS (`NSPanel.orderOut`/`orderFrontRegardless` + `resetUiTimer`), plus `EffectivePercent` reset handling in the tray/status bar. Merged `quiet-expired` → `main`, bumped `mac/Info.plist` to `1.3.2`, and published release `v1.3.2`.
 - **2026-12-01, OpenCode/Claude:** After a reboot the pill showed only "Login expired - open Claude Code" until OpenCode renewed the token. Added the snapshot cache plus a quiet dimmed render while `AuthExpired`, and 0% for windows already reset. Reviewed and kept the other session's Mac `.attrib` change. Verified on Windows with a fake `CLAUDE_CONFIG_DIR` + mock server (dimmed cache, instant recovery on credentials rewrite, 0% after reset). Verified in Mac CI (expired-cached screenshot). Pushed to branch `quiet-expired`, not merged.
 - **2026-11-29, (another session):** Unified the polling state machine (Windows + Mac), Retry-After/backoff, credential watchers, wake recovery, 5h label as reset time. Released v1.3.1.
 - **2026-11-28/29, OpenCode/Claude:** Countdown labels (v1.2.0), start at login by default (v1.3.0), first 429 fix with a mock-server test (Windows + Mac CI).
