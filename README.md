@@ -60,6 +60,8 @@ The tray / menu bar icon shows a ring for your session usage (on Mac, with the p
 
 If the numbers can't be updated, the last values stay on screen with the reason in amber, e.g. *Offline* or *Login expired*.
 
+Claude Code's login token lasts about 8 hours and only Claude Code (or a tool using its login, like OpenCode) renews it; this app never does, so it can't log you out of anything. After a reboot or a long break the token may have expired. The pill then shows your last known numbers dimmed (limits that have reset since show 0%) until the login is renewed, and updates the moment it is.
+
 Anthropic rate-limits the usage endpoint per Claude login, shared with Claude Code and any other usage tools you run. If it answers *Rate limited*, the app sends nothing until the time the server asks for (or 5 min, then 10, 20, 40, up to an hour), then retries on its own. The menu shows when. Clicks and *Refresh now* are paused during that wait, because retrying early keeps the limit in place. Claude Code's login token lasts a few hours and is renewed when you use Claude Code, so opening Claude Code fixes *Login expired*.
 
 ## How it works

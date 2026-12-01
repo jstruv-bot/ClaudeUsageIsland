@@ -1,89 +1,52 @@
 # Handoff: Claude Usage Island
 
-A small Windows overlay app (`.exe`) that shows Claude usage limits (5-hour session, 7-day weekly, and per-model weekly when reported) as a floating "island" pill anywhere on screen.
+**Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
 
-## Status
-- **Built and running.** It was verified on the user's machine to show live data, e.g. `5h 41%  7d 15%` in the bottom-right corner.
-- **Tested (2026-11-27, with scripted mouse + BitBlt screenshots):** live data in the default bottom-right spot; hover expansion (reset times, grows away from the anchored edge); dragging to a new spot and the position surviving a restart; "Lock position" blocking the drag (set via settings.ini, not by clicking the menu item).
-- **Not tested:** the other context-menu options (Style, Show, Size, Opacity, Refresh every), click-through, Start with Windows, multi-monitor, and the expired-token path.
+## Current state
+- **Branch:** `quiet-expired` (pushed, CI green), 1 commit ahead of `main`. It hasn't been merged or released; the user says "push" to merge and release. Latest release: v1.3.1. The mac `Info.plist` version is still 1.3.1; bump it to 1.3.2 when releasing.
+- **Branch contents:** the last good numbers are cached (Windows `%APPDATA%\ClaudeUsageIsland\last-usage.txt`, Mac UserDefaults `LastUsage`; percentages and reset times only). While the phase is `AuthExpired`, the pill shows them dimmed (alpha 115) with no badge. A window whose reset time has passed shows 0%. It also includes another session's reviewed Mac change: the credentials file watcher no longer listens for `.attrib`, which avoids a read → atime → event loop.
+- **Windows build:** `dist\ClaudeUsageIsland.exe` is this build, running on the user's machine with startup on.
+- **Mac:** CI only (no Mac here). Verified: compiles with no warnings, smoke launch, 429/Retry-After mock test, expired-login cached render. Never run on a real Mac with a real login.
 
-## Changes 2026-11-27
-- Removed the Position submenu (6 corner presets, Custom, Move to next monitor) and snap-to-preset. The pill is now free drag-and-drop, plus a **Lock position** menu toggle (`Locked` setting). While locked, a left click only refreshes.
-- Position is saved as an **anchor point** (`PosX`/`PosY`): the pill's left/center/right edge (depending on which third of the screen it's in) and its top/bottom edge (depending on which half). When the width changes or the pill expands, it grows away from that edge. This fixed the old "custom position grows to the right" loose end. If no position is saved, the default is bottom-right of the primary screen, 12 px × DPI from the edges. The old keys `Anchor`, `ScreenName`, `X` and `Y` are ignored.
-- **Bug fix:** hover expansion never worked. `UpdateLayeredWindow` doesn't update WinForms' `Form.Bounds`/`Location`, so `CheckHover` was testing against a stale rect. All window-rect reads now use `WindowRect()` (`GetWindowRect`).
-- While a drag is in progress (`dragging`), `Render()` keeps the window's current position, so timer-driven re-renders can't move it.
-- Removed the empty `if (draw) { }` and the unused `Icon old`.
+## Next steps
+1. When the user approves: merge `quiet-expired` → `main`, bump the mac version, `gh release create v1.3.2 dist\ClaudeUsageIsland.exe --notes-file <utf8 file>`. CI attaches the mac zip.
+2. Untested: multi-monitor, click-through, most menu items by real clicks, and Mac drag/hover/menus/Open at Login on real hardware.
 
-## macOS version (`mac/`)
-- `mac/ClaudeUsageIsland.swift` is a single-file Swift/AppKit port sharing the same `UsageStateMachine` design and features as Windows.
-  - **Window and menus:** a borderless non-activating `NSPanel` at `.statusBar` level, on all Spaces including fullscreen. There's an `NSStatusItem` (session ring + %, plus amber stale dot) instead of the tray icon. Settings live in `UserDefaults` (same key names). "Open at Login" uses `SMAppService` (macOS 13+).
-  - **Login:** runs `/usr/bin/security find-generic-password -s "Claude Code-credentials" -w` on a dedicated `DispatchQueue` with a 3 s timeout and hex-output decoding, and also checks `~/.claude/.credentials.json` (picking whichever has the newer `expiresAt`, or using `CLAUDE_CONFIG_DIR` exclusively when set).
-  - **Coordinates:** AppKit is y-up. The anchor point is the left/center/right edge (by third) and the top/bottom edge (by half of `visibleFrame`), the same as Windows. The default is the top-right, under the menu bar.
-  - **Interaction:** drag is handled manually in `mouseDown/Dragged/Up`, not with the HTCAPTION trick. Hover polls `NSEvent.mouseLocation` every 120 ms (suppressed while dragging).
-- **Build:** `mac/build.sh` uses `swiftc -swift-version 5 -parse-as-library` for arm64 + x86_64, then `lipo`, icon generation (`make_icon.swift` → `iconutil`), ad-hoc `codesign`, and a zip.
-- **CI:** `.github/workflows/mac.yml` runs on macos-latest on any change under `mac/`. It builds, uploads the zip, smoke-tests (launches the app, checks it stays running, `screencapture`), runs a 429 + `Retry-After` mock test via `mac/test/mock_usage.py`, and on a published release attaches the zip.
-- **Can't build locally:** there's no Mac here, so all Mac verification goes through CI.
-- **Verified in CI:** it compiles with zero warnings, launches and stays up, and draws the pill and menu bar ring.
-- **Not verified locally:** live data on a real Mac, Keychain read, `DispatchSource` watching, `didWakeNotification` wake recovery, drag/lock/hover, menus, click-through, Open at Login, and multi-monitor setups.
+## Open questions for the user
+- None pending.
 
-## Files
-| Path | What |
-|---|---|
-| `src/ClaudeUsageIsland.cs` | The whole Windows app (~1,770 lines, one file) |
-| `mac/ClaudeUsageIsland.swift` | The whole macOS app (~1,470 lines, one file) |
-| `build.ps1` | Generates `src/app.ico`, then compiles with the csc that ships with Windows |
-| `src/app.ico` | Generated by build.ps1 (PNG wrapped in an ICO) |
-| `dist/ClaudeUsageIsland.exe` | Build output |
+## Key decisions (and why)
+- **Never refresh or write the token** (user rule). Refreshing rotates the refresh token and could log out Claude Code/OpenCode. So the expired-login state is unavoidable. We show cached numbers quietly and recover instantly via the credentials file watcher.
+- **429 handling:** the endpoint is rate-limited per login, shared with Claude Code and other tools, and retrying inside the block extends it. We honor `Retry-After`, else back off 5→10→20→40→60 min. Manual refresh is blocked while limited and debounced to 30 s. The minimum poll is 2 min, default 5.
+- **No dots on the pill** (user preference). Status shows as short amber text. Countdown labels replace `5h`/`7d` (the 5h label shows its reset clock time).
+- **Start at login is on by default** (first run only; the user's later choice sticks).
 
-Build:
+## Architecture pointers
+- **Windows:** `src/ClaudeUsageIsland.cs`, one file, C# 5 (built-in csc; no `$""`, `?.`, `nameof`, `=>` members, `out var`). `UsageStateMachine` is a pure reducer with generation tokens. Rendering is `PaintIsland` + `UpdateLayeredWindow`. Placement is an anchor point (edge by screen third/half).
+- **Mac:** `mac/ClaudeUsageIsland.swift`, the same design in Swift/AppKit. It reads the token from the Keychain (`security find-generic-password -s "Claude Code-credentials" -w`) or `~/.claude/.credentials.json`.
+- **Test hook:** setting `CLAUDE_USAGE_ISLAND_API_URL` (localhost only) points the app at a mock server, and `CLAUDE_CONFIG_DIR` switches the credentials folder. Both are used for local tests and CI.
+- **Settings:** Windows `%APPDATA%\ClaudeUsageIsland\settings.ini`; Mac UserDefaults `io.github.jstruv-bot.ClaudeUsageIsland`.
+
+## Gotchas
+- `Form.Bounds`/`Location` are stale for the layered window; use `WindowRect()` (`GetWindowRect`).
+- Kill the app and `WaitForExit()` before building, or csc fails with CS0016 (exe locked).
+- Screenshots: `SetProcessDPIAware()` + `BitBlt` with `CAPTUREBLT`. `CopyFromScreen` misses layered windows. The display is 1920×1200 at 150%.
+- PowerShell `Get-Content`/`Set-Content` and `gh ... --notes` re-encode UTF-8 (e.g. `→`). Write release notes with the Write tool and pass `--notes-file`.
+- The `gh` token has the `workflow` scope (needed to push `.github/workflows`).
+
+## Useful commands
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+powershell -ExecutionPolicy Bypass -File .\build.ps1          # Windows build -> dist\
+gh run list --repo jstruv-bot/ClaudeUsageIsland --limit 3       # Mac CI status
+gh run download <id> -n smoke-screenshot -D <dir>                # CI screenshots
 ```
+Local test scripts (not in repo): `%LOCALAPPDATA%\Temp\opencode\island.ps1` (screenshot/drag/hover) and `mock429.ps1` (mock usage server, `-AlwaysOk`).
 
-## Hard constraints
-- **No .NET SDK on this machine.** The build uses `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, which only supports **C# 5**. Don't use string interpolation `$""`, `?.`, `nameof`, expression-bodied members, `out var` or auto-property initializers.
-- References: `System.Windows.Forms`, `System.Drawing`, `System.Web.Extensions` (for `JavaScriptSerializer`, used to parse JSON).
-- Python 3.14 is installed but isn't used.
+## Files of interest
+`src/ClaudeUsageIsland.cs`, `mac/ClaudeUsageIsland.swift`, `mac/build.sh`, `mac/Info.plist`, `mac/test/mock_usage.py`, `.github/workflows/mac.yml`, `build.ps1`, `README.md`.
 
-## Data source
-- The app reads the Claude Code OAuth token from `%USERPROFILE%\.claude\.credentials.json` → `claudeAiOauth.accessToken`. It respects the `CLAUDE_CONFIG_DIR` environment variable. The file is **read-only to us**: we never refresh or write the token, so we don't rotate Claude Code's refresh token.
-- Request: `GET https://api.anthropic.com/api/oauth/usage` with headers `Authorization: Bearer <token>` and `anthropic-beta: oauth-2025-04-20`. TLS 1.2 is forced in `Main`.
-- Response fields used: `five_hour`, `seven_day`, `seven_day_opus` and `seven_day_sonnet`, each with `{ utilization: <0-100>, resets_at: ISO8601 }`. They're null when not applicable. The response also has a newer `limits[]` array (`kind`, `percent`, `resets_at`, `severity`) that we don't use yet.
-- Errors: 401/403 → "Login expired - open Claude Code" (the token lives about 8 hours and only renews when Claude Code is used). 429 → "Rate limited". No response → "Offline". Last good data is kept, and the short reason (e.g. "Offline", "Login expired") is shown in amber text inside the pill after the numbers. The island has no dots: errors with no data are amber text, and Number style uses a plain gap between values.
-
-## Architecture (all in `IslandForm`)
-- **Window:** borderless, `WS_EX_LAYERED | TOOLWINDOW | TOPMOST | NOACTIVATE`. It has no taskbar entry and doesn't steal focus. It's drawn with per-pixel alpha through `UpdateLayeredWindow` (`Push()`), so `OnPaint` isn't used. `SetProcessDPIAware()` is called, and the scale is DPI × a size preset (Small 0.85 / Medium 1 / Large 1.3).
-- **Rendering:** `PaintIsland(g, expanded, draw)` both measures and draws. It queues draw operations as lambdas, then paints the background pill and runs them. `Render()` measures the collapsed and actual sizes, works out the placement, and pushes the bitmap.
-- **Placement:** `AnchorPoint()` gives the saved anchor point, or bottom-right by default. `RectAt(anchor, size, workArea)` turns it into a rectangle (left/center/right by screen third, top/bottom by half, clamped to the work area). `AnchorOf(rect, workArea)` is the inverse and is used after a drag. Both collapsed and expanded sizes use the same anchor, so expansion grows away from the edge. The screen is `Screen.FromPoint(anchor)`.
-- **Input:**
-  - Left mouse-down uses the `WM_NCLBUTTONDOWN/HTCAPTION` trick to drag (skipped when `Locked`). Releasing without moving counts as a click, which refreshes. Releasing after a move calls `OnDragEnd()`, which saves the anchor point.
-  - Right click (`WM_CONTEXTMENU`) opens the menu.
-  - Double-click on the caption is swallowed, so it can't maximize.
-- **State machine & polling:** Both Windows and macOS run a pure UI-thread reducer (`UsageStateMachine`) with monotonic `InFlightGeneration` tokens so cancelled or stale responses cannot overwrite newer state.
-  - **Rate limiting:** `/api/oauth/usage` is rate-limited per Claude login (shared with Claude Code and other tools). On HTTP `429`, `RateLimited` blocks all requests (timer, clicks, wake, credential changes) until `RetryAfterUtc` (`Retry-After` if valid, else `5 → 10 → 20 → 40 → 60 min` via `RateLimitStreak`, clamped to `1–60 min` plus `1–5 s` positive jitter). `"Refresh now"` is disabled during the wait, and manual refreshes are debounced within `30 s` of the last request (manual clicks also skip the local `expiresAt` pre-flight check as a clock-skew escape hatch).
-  - **Transient errors (`StaleBackoff`):** `Offline`, `ServerError`, `ParseError`, `EmptyWindows`, `CredentialBusy`, and `KeychainLocked` preserve the last snapshot and back off exponentially (`±15%` jitter, capped at `30 min`) using `ConsecutiveFailures`.
-  - **Auth errors & watchers:** `Unauthenticated` clears `Snapshot`; `AuthExpired` (`401`/`403` after one credential re-read, or local `expiresAt <= now + 30s` on background polls) preserves the last snapshot with `"Login expired"` in amber. Both poll locally every `300 s` (skipping network if the SHA-256 token fingerprint hasn't changed). `FileSystemWatcher` (Windows) and `DispatchSource` folder + file vnode watchers (macOS), plus `SystemEvents.PowerModeChanged` / `NSWorkspace.didWakeNotification`, trigger immediate recovery.
-  - **Test hook:** Setting `CLAUDE_USAGE_ISLAND_API_URL` (localhost `http://127.0.0.1:` / `http://localhost:` only) points the app at a local mock server.
-- **Timers:**
-  - Poll: one-shot timer scheduled for `NextFetchUtc`; default `RefreshSeconds` is `300`, minimum `120` (options `2 / 5 / 10 / 15 min`).
-  - UI: 30 s. Updates relative reset times/countdowns, tray/menu-bar, and reasserts topmost (Windows).
-  - Hover: polls every 120 ms and expands after 2 ticks (suppressed while dragging).
-- **5h reset display:** With `CountdownLabels` on, `five_hour` shows its local reset clock time (e.g. `2:00 AM`) while `seven_day` shows days/hours (`2d`). On hover, `five_hour` shows `resets at <time>` (or `resets now`).
-- **Fetching** runs off the UI thread (`ThreadPool` + guarded `BeginInvoke` on Windows with `HttpWebRequest.Abort()` cancellation and `WebException.Response` disposal; `Task` + `URLSessionConfiguration.ephemeral` on macOS).
-- **Tray:** `NotifyIcon` with a dynamically drawn ring showing session % (plus an amber corner badge dot when stale). Its old `Icon` and `HICON` are disposed/destroyed cleanly, and `tray.Text` budgets its 63-char cap so errors aren't clipped. Shares the same `ContextMenuStrip`, rebuilt on `Opening`.
-- **Settings:** `%APPDATA%\ClaudeUsageIsland\settings.ini` (key=value). Keys: PosX, PosY (only written once the pill has been dragged), Locked, CountdownLabels, Style (Island|Number), Size, ShowSession, ShowWeekly, ShowModels, Opacity, RefreshSeconds, ClickThrough, ExpandOnHover.
-- **Autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ClaudeUsageIsland`. It's on by default: on the first run (`AutostartConfigured` not yet set), `OnShown` registers it and saves `AutostartConfigured=True`. After that, the user's menu choice is respected. While autostart is on, every launch rewrites the value with the current exe path, so moving the exe doesn't break it. On the Mac, the first launch calls `SMAppService.mainApp.register()` (13+) behind the same flag in UserDefaults.
-- **Single instance:** a named mutex, `ClaudeUsageIsland_SingleInstance`.
-- **Colors:** green < 50%, amber 50–79%, red ≥ 80%. Accent is #D97757 and the background is near-black at 236 alpha.
-
-## Gotchas found while building
-- Members named `Visible()`, `Scale` and `Paint` shadowed Form members (CS0108). They were renamed to `VisibleWindows()`, `UiScale` and `PaintIsland`.
-- **Screenshots used for checking:** `Graphics.CopyFromScreen` does **not** capture layered windows. A non-DPI-aware PowerShell also gets scaled coordinates. Capture works with P/Invoke `BitBlt(... SRCCOPY | CAPTUREBLT)` after calling `SetProcessDPIAware()`. The user's display is 1920×1200 at 150% scale, and the window sits at about (1577,1065)–(1902,1110) by default. When rebuilding, kill the process and wait for it to exit (`$_.Kill(); $_.WaitForExit()`). Otherwise csc can fail with CS0016 because the .exe is still locked.
-
-## Known loose ends / ideas
-- There's no "reset position" option. If the pill ends up somewhere awkward, delete `PosX`/`PosY` from settings.ini. A saved position on a monitor that's since been disconnected gets clamped onto the nearest screen.
-- If the pill expands mid-drag (hover kicks in after about 240 ms), it grows from its current top-left until you drop it.
-- Gotcha: `Form.Bounds`/`Location` are stale for this window (see above). Use `WindowRect()`.
-- No token refresh, by design. Possible improvement: detect `expiresAt` and show the expiry message without making a request.
-- Could switch to the response's `limits[]` array for forward compatibility.
-- Could add "hide when a fullscreen app is focused", a dark-themed context menu, or optional extra-usage/spend display (`extra_usage`, `spend`).
+## Log
+- **2026-12-01, OpenCode/Claude:** After a reboot the pill showed only "Login expired - open Claude Code" until OpenCode renewed the token. Added the snapshot cache plus a quiet dimmed render while `AuthExpired`, and 0% for windows already reset. Reviewed and kept the other session's Mac `.attrib` change. Verified on Windows with a fake `CLAUDE_CONFIG_DIR` + mock server (dimmed cache, instant recovery on credentials rewrite, 0% after reset). Verified in Mac CI (expired-cached screenshot). Pushed to branch `quiet-expired`, not merged.
+- **2026-11-29, (another session):** Unified the polling state machine (Windows + Mac), Retry-After/backoff, credential watchers, wake recovery, 5h label as reset time. Released v1.3.1.
+- **2026-11-28/29, OpenCode/Claude:** Countdown labels (v1.2.0), start at login by default (v1.3.0), first 429 fix with a mock-server test (Windows + Mac CI).
+- **2026-11-27, OpenCode/Claude:** Drag-and-drop with Lock position, hover fix, no-dots status text, the context menu closes on outside click, README/LICENSE, the Mac port with CI, releases v1.0.0–v1.1.0.
