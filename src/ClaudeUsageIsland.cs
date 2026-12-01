@@ -55,6 +55,7 @@ namespace ClaudeUsageIsland
         public bool ClickThrough = false;
         public bool ExpandOnHover = true;
         public bool CountdownLabels = false;
+        public bool HideWhenLimitReached = false;
         public bool AutostartConfigured = false;
 
         public static string Dir
@@ -90,6 +91,7 @@ namespace ClaudeUsageIsland
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
                         case "ExpandOnHover": if (bool.TryParse(v, out b)) s.ExpandOnHover = b; break;
                         case "CountdownLabels": if (bool.TryParse(v, out b)) s.CountdownLabels = b; break;
+                        case "HideWhenLimitReached": if (bool.TryParse(v, out b)) s.HideWhenLimitReached = b; break;
                         case "AutostartConfigured": if (bool.TryParse(v, out b)) s.AutostartConfigured = b; break;
                     }
                 }
@@ -120,6 +122,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("ClickThrough=" + ClickThrough);
                 sb.AppendLine("ExpandOnHover=" + ExpandOnHover);
                 sb.AppendLine("CountdownLabels=" + CountdownLabels);
+                sb.AppendLine("HideWhenLimitReached=" + HideWhenLimitReached);
                 sb.AppendLine("AutostartConfigured=" + AutostartConfigured);
                 File.WriteAllText(FilePath, sb.ToString());
             }
@@ -936,7 +939,7 @@ namespace ClaudeUsageIsland
 
         Settings settings = Settings.Load();
         UsageState state = new UsageState();
-        bool hovered, dragging, pendingRender;
+        bool hovered, dragging, pendingRender, pillHidden;
         int hoverTicks;
         float dpi = 1f;
 
@@ -948,6 +951,7 @@ namespace ClaudeUsageIsland
         System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer credDebounceTimer = new System.Windows.Forms.Timer();
+        System.Windows.Forms.Timer resetUiTimer = new System.Windows.Forms.Timer();
         FileSystemWatcher credWatcher;
         NotifyIcon tray = new NotifyIcon();
         ContextMenuStrip menu = new ContextMenuStrip();
@@ -993,6 +997,12 @@ namespace ClaudeUsageIsland
                 credDebounceTimer.Stop();
                 ApplyEffects(UsageStateMachine.OnCredentialsChanged(state, DateTime.UtcNow));
             };
+            resetUiTimer.Tick += delegate
+            {
+                resetUiTimer.Stop();
+                Render();
+                UpdateTray();
+            };
         }
 
         protected override CreateParams CreateParams
@@ -1033,6 +1043,7 @@ namespace ClaudeUsageIsland
             uiTimer.Dispose();
             hoverTimer.Dispose();
             credDebounceTimer.Dispose();
+            resetUiTimer.Dispose();
             tray.Visible = false;
             tray.Dispose();
             if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; }
@@ -1195,6 +1206,7 @@ namespace ClaudeUsageIsland
                 uiTimer.Stop();
                 hoverTimer.Stop();
                 credDebounceTimer.Stop();
+                resetUiTimer.Stop();
             }
             else if (fx.StopPollTimer)
             {
@@ -1453,10 +1465,67 @@ namespace ClaudeUsageIsland
             }
         }
 
+        static bool IsReset(UsageWindow w, DateTime nowUtc)
+        {
+            return w.ResetsUtc.HasValue && w.ResetsUtc.Value <= nowUtc;
+        }
+
+        static double EffectivePercent(UsageWindow w, DateTime nowUtc)
+        {
+            return IsReset(w, nowUtc) ? 0 : w.Percent;
+        }
+
+        bool LimitsReached(DateTime nowUtc, out DateTime? nextResetUtc)
+        {
+            nextResetUtc = null;
+            if (!settings.HideWhenLimitReached) return false;
+            List<UsageWindow> wins = VisibleWindows();
+            if (wins.Count == 0) return false;
+            bool reached = false;
+            foreach (UsageWindow w in wins)
+            {
+                if (!IsReset(w, nowUtc) && w.Percent >= 100.0)
+                {
+                    reached = true;
+                    if (w.ResetsUtc.HasValue && (!nextResetUtc.HasValue || w.ResetsUtc.Value < nextResetUtc.Value))
+                        nextResetUtc = w.ResetsUtc.Value;
+                }
+            }
+            return reached;
+        }
+
         void Render()
         {
             if (state.ShuttingDown || IsDisposed || !IsHandleCreated) return;
             if (dragging) { pendingRender = true; return; }
+
+            DateTime nowUtc = DateTime.UtcNow;
+            DateTime? nextResetUtc;
+            if (LimitsReached(nowUtc, out nextResetUtc))
+            {
+                hovered = false;
+                hoverTicks = 0;
+                if (!pillHidden)
+                {
+                    pillHidden = true;
+                    SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0080);
+                }
+                if (nextResetUtc.HasValue)
+                {
+                    double ms = (nextResetUtc.Value - nowUtc).TotalMilliseconds + 1000.0;
+                    int interval = (int)Math.Max(1000.0, Math.Min((double)int.MaxValue, Math.Ceiling(ms)));
+                    resetUiTimer.Stop();
+                    resetUiTimer.Interval = interval;
+                    resetUiTimer.Start();
+                }
+                else
+                {
+                    resetUiTimer.Stop();
+                }
+                return;
+            }
+
+            resetUiTimer.Stop();
             bool expanded = hovered && settings.ExpandOnHover && VisibleWindows().Count > 0;
             Size collapsed, actual;
             using (Bitmap mb = new Bitmap(1, 1))
@@ -1477,6 +1546,11 @@ namespace ClaudeUsageIsland
                 }
                 Point pos = Placement(actual);
                 Push(bmp, pos);
+            }
+            if (pillHidden)
+            {
+                pillHidden = false;
+                SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040);
             }
         }
 
@@ -1601,7 +1675,7 @@ namespace ClaudeUsageIsland
 
         void CheckHover()
         {
-            if (dragging) return;
+            if (dragging || pillHidden) return;
             bool over = WindowRect().Contains(Cursor.Position);
             if (over) hoverTicks++; else hoverTicks = 0;
             bool want = hoverTicks >= 2;
@@ -1610,7 +1684,7 @@ namespace ClaudeUsageIsland
 
         void KeepOnTop()
         {
-            if (IsHandleCreated) SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+            if (IsHandleCreated && !pillHidden) SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
         }
 
         void ApplyClickThrough()
@@ -1624,6 +1698,7 @@ namespace ClaudeUsageIsland
         void UpdateTray()
         {
             if (state.ShuttingDown || IsDisposed) return;
+            DateTime nowUtc = DateTime.UtcNow;
             UsageWindow session = null;
             UsageWindow weekly = null;
             if (state.Snapshot != null)
@@ -1643,11 +1718,11 @@ namespace ClaudeUsageIsland
             }
             else if (state.ErrorBadge != null)
             {
-                string head = session != null ? "5h " + Pct(session.Percent) : "Claude";
+                string head = session != null ? "5h " + Pct(EffectivePercent(session, nowUtc)) : "Claude";
                 string withErr = head + " - " + state.ErrorBadge;
                 if (weekly != null)
                 {
-                    string both = head + ", 7d " + Pct(weekly.Percent) + " - " + state.ErrorBadge;
+                    string both = head + ", 7d " + Pct(EffectivePercent(weekly, nowUtc)) + " - " + state.ErrorBadge;
                     tip = both.Length <= 63 ? both : withErr;
                 }
                 else tip = withErr;
@@ -1657,14 +1732,14 @@ namespace ClaudeUsageIsland
                 StringBuilder sb = new StringBuilder();
                 if (session != null)
                 {
-                    sb.Append(session.Long + ": " + Pct(session.Percent));
-                    if (session.ResetsUtc.HasValue) sb.Append(" (resets " + ResetTime(session.ResetsUtc.Value) + ")");
+                    sb.Append(session.Long + ": " + Pct(EffectivePercent(session, nowUtc)));
+                    if (session.ResetsUtc.HasValue && !IsReset(session, nowUtc)) sb.Append(" (resets " + ResetTime(session.ResetsUtc.Value) + ")");
                 }
                 if (weekly != null)
                 {
                     if (sb.Length > 0) sb.Append("\n");
-                    sb.Append(weekly.Long + ": " + Pct(weekly.Percent));
-                    if (weekly.ResetsUtc.HasValue) sb.Append(" (" + Until(weekly.ResetsUtc) + ")");
+                    sb.Append(weekly.Long + ": " + Pct(EffectivePercent(weekly, nowUtc)));
+                    if (weekly.ResetsUtc.HasValue && !IsReset(weekly, nowUtc)) sb.Append(" (" + Until(weekly.ResetsUtc) + ")");
                 }
                 tip = sb.Length == 0 ? "Claude usage" : sb.ToString();
             }
@@ -1680,9 +1755,10 @@ namespace ClaudeUsageIsland
                     using (Pen track = new Pen(TrackColor, 5f)) g.DrawEllipse(track, 5, 5, 22, 22);
                     if (session != null)
                     {
-                        float sweep = (float)(Math.Max(0, Math.Min(100, session.Percent)) * 3.6);
+                        double sPct = EffectivePercent(session, nowUtc);
+                        float sweep = (float)(Math.Max(0, Math.Min(100, sPct)) * 3.6);
                         if (sweep > 0)
-                            using (Pen arc = new Pen(ColorFor(session.Percent), 5f)) g.DrawArc(arc, 5, 5, 22, 22, -90, Math.Max(sweep, 8));
+                            using (Pen arc = new Pen(ColorFor(sPct), 5f)) g.DrawArc(arc, 5, 5, 22, 22, -90, Math.Max(sweep, 8));
                         if (state.ErrorBadge != null)
                         {
                             using (SolidBrush badge = new SolidBrush(Amber)) g.FillEllipse(badge, 21, 21, 9, 9);
@@ -1772,6 +1848,7 @@ namespace ClaudeUsageIsland
             show.DropDownItems.Add(Item("Model-specific weekly limits (when reported)", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Countdown labels (time until reset)", settings.CountdownLabels, delegate { settings.CountdownLabels = !settings.CountdownLabels; Changed(); }));
+            show.DropDownItems.Add(Item("Hide when limits reached", settings.HideWhenLimitReached, delegate { settings.HideWhenLimitReached = !settings.HideWhenLimitReached; Changed(); }));
             menu.Items.Add(show);
 
             ToolStripMenuItem size = new ToolStripMenuItem("Size");

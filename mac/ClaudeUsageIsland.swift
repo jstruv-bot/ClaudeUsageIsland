@@ -17,6 +17,7 @@ final class Settings {
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true,
             "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
+            "HideWhenLimitReached": false,
         ])
     }
 
@@ -31,6 +32,7 @@ final class Settings {
     var expandOnHover: Bool { get { d.bool(forKey: "ExpandOnHover") } set { d.set(newValue, forKey: "ExpandOnHover") } }
     var locked: Bool { get { d.bool(forKey: "Locked") } set { d.set(newValue, forKey: "Locked") } }
     var countdownLabels: Bool { get { d.bool(forKey: "CountdownLabels") } set { d.set(newValue, forKey: "CountdownLabels") } }
+    var hideWhenLimitReached: Bool { get { d.bool(forKey: "HideWhenLimitReached") } set { d.set(newValue, forKey: "HideWhenLimitReached") } }
     var autostartConfigured: Bool { get { d.bool(forKey: "AutostartConfigured") } set { d.set(newValue, forKey: "AutostartConfigured") } }
 
     // Anchor point of the collapsed pill: its left/center/right edge (by screen third) and top/bottom edge (by half).
@@ -912,6 +914,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hoverTicks = 0
     var dragging = false
     var pendingRender = false
+    var pillHidden = false
     var mouseMoved = false
     var downMouse = NSPoint.zero
     var downOrigin = NSPoint.zero
@@ -921,6 +924,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var uiTimer: Timer?
     var hoverTimer: Timer?
     var credDebounceTimer: Timer?
+    var resetUiTimer: Timer?
     var dirSource: DispatchSourceFileSystemObject?
     var fileSource: DispatchSourceFileSystemObject?
 
@@ -963,7 +967,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                          name: NSWorkspace.didWakeNotification, object: nil)
 
         render()
-        panel.orderFrontRegardless()
         updateStatusItem()
         applyEffects(UsageStateMachine.onAppLaunched(&state, nowUtc: Date()))
 
@@ -1099,6 +1102,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             uiTimer?.invalidate(); uiTimer = nil
             hoverTimer?.invalidate(); hoverTimer = nil
             credDebounceTimer?.invalidate(); credDebounceTimer = nil
+            resetUiTimer?.invalidate(); resetUiTimer = nil
         } else if fx.stopPollTimer {
             pollTimer?.invalidate(); pollTimer = nil
         }
@@ -1237,9 +1241,69 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (NSSize(width: ceil(max(x, h)), height: ceil(h)), ops)
     }
 
+    private func isReset(_ w: UsageWindow, _ nowUtc: Date) -> Bool {
+        w.resets.map { $0 <= nowUtc } ?? false
+    }
+
+    private func effectivePercent(_ w: UsageWindow, _ nowUtc: Date) -> Double {
+        isReset(w, nowUtc) ? 0 : w.percent
+    }
+
+    private func limitsReached(_ nowUtc: Date) -> (Bool, Date?) {
+        guard st.hideWhenLimitReached else { return (false, nil) }
+        let wins = visibleWindows()
+        if wins.isEmpty { return (false, nil) }
+        var reached = false
+        var earliestReset: Date? = nil
+        for w in wins {
+            if !isReset(w, nowUtc) && w.percent >= 100.0 {
+                reached = true
+                if let r = w.resets, (earliestReset == nil || r < earliestReset!) {
+                    earliestReset = r
+                }
+            }
+        }
+        return (reached, earliestReset)
+    }
+
+    private func scheduleResetUiTimer(at targetUtc: Date, nowUtc: Date) {
+        resetUiTimer?.invalidate()
+        let delay = max(1.0, targetUtc.timeIntervalSince(nowUtc) + 1.0)
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.state.shuttingDown else { return }
+                self.resetUiTimer = nil
+                self.render()
+                self.updateStatusItem()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        resetUiTimer = t
+    }
+
     @objc func render() {
         guard panel != nil, !state.shuttingDown else { return }
         if dragging { pendingRender = true; return }
+        let nowUtc = Date()
+        let (reached, nextResetUtc) = limitsReached(nowUtc)
+        if reached {
+            hovered = false
+            hoverTicks = 0
+            if !pillHidden {
+                pillHidden = true
+                panel.orderOut(nil)
+            }
+            if let target = nextResetUtc {
+                scheduleResetUiTimer(at: target, nowUtc: nowUtc)
+            } else {
+                resetUiTimer?.invalidate()
+                resetUiTimer = nil
+            }
+            return
+        }
+
+        resetUiTimer?.invalidate()
+        resetUiTimer = nil
         let expanded = hovered && st.expandOnHover && !visibleWindows().isEmpty
         let (size, ops) = layout(expanded: expanded)
         view.ops = ops
@@ -1248,6 +1312,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.alphaValue = CGFloat(st.opacity) / 100
         view.needsDisplay = true
+        if pillHidden || !panel.isVisible {
+            pillHidden = false
+            panel.orderFrontRegardless()
+        }
     }
 
     // MARK: placement
@@ -1334,7 +1402,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func checkHover() {
-        guard panel != nil, !dragging else { return }
+        guard panel != nil, !dragging, !pillHidden else { return }
         let over = NSMouseInRect(NSEvent.mouseLocation, panel.frame, false)
         hoverTicks = over ? hoverTicks + 1 : 0
         let want = hoverTicks >= 2
@@ -1345,7 +1413,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateStatusItem() {
         guard !state.shuttingDown, let button = statusItem?.button else { return }
+        let nowUtc = Date()
         let session = state.snapshot?.windows.first { $0.key == "five_hour" }
+        let sessionPct = session.map { effectivePercent($0, nowUtc) }
         let hasError = state.errorMessage != nil
         let showStaleDot = session != nil && state.errorBadge != nil
         let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { r in
@@ -1354,14 +1424,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ring.lineWidth = 2.5
             NSColor.tertiaryLabelColor.setStroke()
             ring.stroke()
-            if let sw = session {
-                if sw.percent > 0 {
-                    let sweep = CGFloat(max(8, min(100, sw.percent) * 3.6))
+            if let pct = sessionPct {
+                if pct > 0 {
+                    let sweep = CGFloat(max(8, min(100, pct) * 3.6))
                     let arc = NSBezierPath()
                     arc.appendArc(withCenter: center, radius: r.width / 2 - 2, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
                     arc.lineWidth = 2.5
                     arc.lineCapStyle = .round
-                    colorFor(sw.percent).setStroke()
+                    colorFor(pct).setStroke()
                     arc.stroke()
                 }
                 if showStaleDot {
@@ -1375,18 +1445,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         button.image = img
-        button.title = session.map { " " + pctText($0.percent) } ?? ""
+        button.title = sessionPct.map { " " + pctText($0) } ?? ""
 
-        let nowUtc = Date()
         var tip: [String] = []
         for w in state.snapshot?.windows ?? [] where w.key == "five_hour" || w.key == "seven_day" {
+            let pct = effectivePercent(w, nowUtc)
             let resetDesc: String
-            if let r = w.resets {
+            if let r = w.resets, !isReset(w, nowUtc) {
                 resetDesc = w.key == "five_hour" ? " (resets " + resetTime(r) + ")" : " (" + until(r) + ")"
             } else {
                 resetDesc = ""
             }
-            tip.append(w.long + ": " + pctText(w.percent) + resetDesc)
+            tip.append(w.long + ": " + pctText(pct) + resetDesc)
         }
         if let err = state.errorMessage {
             var errLine = err
@@ -1444,6 +1514,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("Model-specific weekly limits (when reported)", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
             .separator(),
             ActionItem("Countdown labels (time until reset)", checked: st.countdownLabels) { [unowned self] in self.st.countdownLabels.toggle(); self.changed() },
+            ActionItem("Hide when limits reached", checked: st.hideWhenLimitReached) { [unowned self] in self.st.hideWhenLimitReached.toggle(); self.changed() },
         ]))
 
         menu.addItem(submenu("Size", ["Small", "Medium", "Large"].map { v in

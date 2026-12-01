@@ -25,7 +25,7 @@
 - **Windows:** `src/ClaudeUsageIsland.cs`, one file, C# 5 (built-in csc; no `$""`, `?.`, `nameof`, `=>` members, `out var`). `UsageStateMachine` is a pure reducer with generation tokens. Rendering is `PaintIsland` + `UpdateLayeredWindow`. Placement is an anchor point (edge by screen third/half).
 - **Mac:** `mac/ClaudeUsageIsland.swift`, the same design in Swift/AppKit. It reads the token from the Keychain (`security find-generic-password -s "Claude Code-credentials" -w`) or `~/.claude/.credentials.json`.
 - **Test hook:** setting `CLAUDE_USAGE_ISLAND_API_URL` (localhost only) points the app at a mock server, and `CLAUDE_CONFIG_DIR` switches the credentials folder. Both are used for local tests and CI.
-- **Settings:** Windows `%APPDATA%\ClaudeUsageIsland\settings.ini`; Mac UserDefaults `io.github.jstruv-bot.ClaudeUsageIsland`.
+- **Settings:** Windows `%APPDATA%\ClaudeUsageIsland\settings.ini`; Mac UserDefaults `io.github.jstruv-bot.ClaudeUsageIsland`. Includes `HideWhenLimitReached` (under `Show → Hide when limits reached`): hides the floating pill when any visible window is at `>= 100%` (not yet reset) and arms `resetUiTimer` to reappear 1 s after the earliest blocking reset time (keeping the tray/menu bar icon visible).
 
 ## Gotchas
 - `Form.Bounds`/`Location` are stale for the layered window; use `WindowRect()` (`GetWindowRect`).
@@ -46,6 +46,7 @@ Local test scripts (not in repo): `%LOCALAPPDATA%\Temp\opencode\island.ps1` (scr
 `src/ClaudeUsageIsland.cs`, `mac/ClaudeUsageIsland.swift`, `mac/build.sh`, `mac/Info.plist`, `mac/test/mock_usage.py`, `.github/workflows/mac.yml`, `build.ps1`, `README.md`.
 
 ## Log
+- **2026-12-01, agy/Hydrogen:** Added `Show → Hide when limits reached` (`HideWhenLimitReached` setting, off by default) on both Windows (`SetWindowPos` `SWP_HIDEWINDOW`/`SWP_SHOWWINDOW` + `resetUiTimer`) and macOS (`NSPanel.orderOut`/`orderFrontRegardless` + `resetUiTimer`), plus `EffectivePercent` reset handling in the tray/status bar.
 - **2026-12-01, OpenCode/Claude:** After a reboot the pill showed only "Login expired - open Claude Code" until OpenCode renewed the token. Added the snapshot cache plus a quiet dimmed render while `AuthExpired`, and 0% for windows already reset. Reviewed and kept the other session's Mac `.attrib` change. Verified on Windows with a fake `CLAUDE_CONFIG_DIR` + mock server (dimmed cache, instant recovery on credentials rewrite, 0% after reset). Verified in Mac CI (expired-cached screenshot). Pushed to branch `quiet-expired`, not merged.
 - **2026-11-29, (another session):** Unified the polling state machine (Windows + Mac), Retry-After/backoff, credential watchers, wake recovery, 5h label as reset time. Released v1.3.1.
 - **2026-11-28/29, OpenCode/Claude:** Countdown labels (v1.2.0), start at login by default (v1.3.0), first 429 fix with a mock-server test (Windows + Mac CI).

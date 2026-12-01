@@ -49,7 +49,7 @@ You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 Menu options:
 - **Lock position**: stops the pill from being dragged
 - **Style**: Island (labels + bars) or Number only, and Expand on hover
-- **Show**: choose which limits appear, and **Countdown labels**: replace `5h` with its reset clock time (e.g. `2:00 AM`) and `7d` with time left until reset (e.g. `2d`)
+- **Show**: choose which limits appear, **Countdown labels** (replace `5h` with its reset clock time, e.g. `2:00 AM`, and `7d` with time left until reset, e.g. `2d`), and **Hide when limits reached** (hide the pill while any shown limit is at 100%, then bring it back once it resets or drops below 100%; the tray/menu bar icon stays visible)
 - **Size**: Small / Medium / Large
 - **Opacity**
 - **Refresh every**: 2 / 5 / 10 / 15 minutes (default 5)
