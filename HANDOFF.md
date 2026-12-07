@@ -1,18 +1,21 @@
 # Handoff: Claude Usage Island
 
-**Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
+**Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login, plus a second Google Antigravity (`agy`) row. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
 
 ## Current state
-- **Branch:** `main`, merged from `quiet-expired` and released as **v1.3.2** (`mac/Info.plist` bumped to `1.3.2`).
-- **Release contents (`v1.3.2`):**
-  - Last good numbers are cached (Windows `%APPDATA%\ClaudeUsageIsland\last-usage.txt`, Mac UserDefaults `LastUsage`; percentages and reset times only). While `AuthExpired`, the pill shows them dimmed (alpha 115) with no badge; windows whose reset time has passed show `0%`.
-  - macOS credentials file watcher no longer listens for `.attrib` (avoids read → atime → event loop).
-  - **Show → Hide when limits reached** (`HideWhenLimitReached`, off by default): hides the floating pill when any shown limit is at `>= 100%` (not yet reset) and reappears 1 s after the earliest blocking reset time (keeping the tray/menu bar icon visible).
-- **Windows build:** `dist\ClaudeUsageIsland.exe` is built from this commit.
-- **Mac:** CI only (no Mac here). Verified: compiles with zero warnings, smoke launch, 429/Retry-After mock test, expired-login cached render. Never run on a real Mac with a real login.
+- **Branch:** `main`, preparing **v1.4.0** (Google Antigravity row + UI/startup updates).
+- **Antigravity integration:**
+  - Dual independent `UsageState` machines (`ProviderProfile.Claude` + `ProviderProfile.Antigravity`) sharing `UsageStateMachine`.
+  - `AgyClient` runs `agy usage --output-format json` (`%LOCALAPPDATA%\agy\bin\agy.exe` / `PATH` on Windows; `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, `PATH` on Mac; 20s timeout + cancellation), converts `remaining_fraction` to `% used`, and orders `5h` before `weekly` (extra groups gated by `ShowModels`).
+  - `Show → Claude` and `Show → Antigravity (agy)` (`ShowAntigravity` auto-defaults to `AgyClient.ResolveBinary() != null` unless explicitly toggled).
+  - 2-row pill: Claude top row (orange tint `#D97757` alpha 34 + tight-cropped official Claude starburst icon), Antigravity bottom row (Gemini green tint `#34A853` alpha 30 + tight-cropped official Google Antigravity A-arch icon), borderless outer edges, column-aligned across rows; dual concentric tray/menu bar rings; per-row `HideWhenLimitReached`; continuous `Size` slider (`50%–200%`, `SizePercent`, migrating legacy `Small`/`Medium`/`Large`).
+  - Caches: `last-usage.txt` / `last-usage-agy.txt` (Windows) and `LastUsage` / `LastUsageAgy` (Mac).
+- **Windows build:** `dist\ClaudeUsageIsland.exe` is built and verified after the final C# edit.
+- **Mac:** edited (`mac/ClaudeUsageIsland.swift` + `.github/workflows/mac.yml` dual-row CI test), not yet pushed/built in Mac CI.
 
 ## Next steps
-1. Untested: multi-monitor, click-through, most menu items by real clicks, and Mac drag/hover/menus/Open at Login on real hardware.
+1. Push / run Mac CI (`.github/workflows/mac.yml`) to verify `mac/ClaudeUsageIsland.swift` builds with zero warnings and passes `Dual-row test`.
+2. Untested on real hardware: multi-monitor, click-through, menu click-toggling `Show → Claude / Antigravity`, and Mac drag/hover/menus/Open at Login.
 
 ## Open questions for the user
 - None pending.
@@ -20,13 +23,13 @@
 ## Key decisions (and why)
 - **Never refresh or write the token** (user rule). Refreshing rotates the refresh token and could log out Claude Code/OpenCode. So the expired-login state is unavoidable. We show cached numbers quietly and recover instantly via the credentials file watcher.
 - **429 handling:** the endpoint is rate-limited per login, shared with Claude Code and other tools, and retrying inside the block extends it. We honor `Retry-After`, else back off 5→10→20→40→60 min. Manual refresh is blocked while limited and debounced to 30 s. The minimum poll is 2 min, default 5.
-- **No dots on the pill** (user preference). Status shows as short amber text. Countdown labels replace `5h`/`7d` (the 5h label shows its reset clock time).
-- **Start at login is on by default** (first run only; the user's later choice sticks).
+- **No dots on the pill** (user preference). Status shows as short amber text. Countdown labels replace `7d` with time remaining while keeping `5h` compact on both rows.
+- **Start at login is on by default** and persisted (`StartWithWindows` on Windows, `OpenAtLogin` on macOS) so startup stays registered unless turned off in the menu or settings.
 
 ## Architecture pointers
 - **Windows:** `src/ClaudeUsageIsland.cs`, one file, C# 5 (built-in csc; no `$""`, `?.`, `nameof`, `=>` members, `out var`). `UsageStateMachine` is a pure reducer with generation tokens. Rendering is `PaintIsland` + `UpdateLayeredWindow`. Placement is an anchor point (edge by screen third/half).
 - **Mac:** `mac/ClaudeUsageIsland.swift`, the same design in Swift/AppKit. It reads the token from the Keychain (`security find-generic-password -s "Claude Code-credentials" -w`) or `~/.claude/.credentials.json`.
-- **Test hook:** setting `CLAUDE_USAGE_ISLAND_API_URL` (localhost only) points the app at a mock server, and `CLAUDE_CONFIG_DIR` switches the credentials folder. Both are used for local tests and CI.
+- **Test hook:** setting `CLAUDE_USAGE_ISLAND_API_URL` (localhost only) points Claude requests at a mock server, `CLAUDE_CONFIG_DIR` switches the Claude credentials folder, and `CLAUDE_USAGE_ISLAND_AGY_BIN` / `CLAUDE_USAGE_ISLAND_AGY_CMD` override the `agy` binary/command for tests and CI.
 - **Settings:** Windows `%APPDATA%\ClaudeUsageIsland\settings.ini`; Mac UserDefaults `io.github.jstruv-bot.ClaudeUsageIsland`. Includes `HideWhenLimitReached` (under `Show → Hide when limits reached`): hides the floating pill when any visible window is at `>= 100%` (not yet reset) and arms `resetUiTimer` to reappear 1 s after the earliest blocking reset time (keeping the tray/menu bar icon visible).
 
 ## Gotchas
@@ -48,6 +51,7 @@ Local test scripts (not in repo): `%LOCALAPPDATA%\Temp\opencode\island.ps1` (scr
 `src/ClaudeUsageIsland.cs`, `mac/ClaudeUsageIsland.swift`, `mac/build.sh`, `mac/Info.plist`, `mac/test/mock_usage.py`, `.github/workflows/mac.yml`, `build.ps1`, `README.md`.
 
 ## Log
+- **2026-12-07, agy/Hydrogen:** Added Google Antigravity (`agy`) usage row on Windows + macOS (dual `UsageState` + `ProviderProfile`, `AgyClient` running `agy usage --output-format json`, Claude orange / Gemini green row tints + tight-cropped 64×64 official Claude & Antigravity PNG icons embedded in both binaries, borderless edges, column-aligned rows, dual concentric tray/menu bar rings, per-row `HideWhenLimitReached`, `Show → Claude / Antigravity (agy)`, continuous `Size` slider `50%–200%`, Windows tray left-click opens menu, persisted `StartWithWindows`/`OpenAtLogin` startup setting, and dual-row Mac CI test). Verified Windows build, live `agy` fetch + `last-usage-agy.txt` cache, startup `Run` key restoration (`StartWithWindows=True`), unit checks (`UnitCheck.exe`), menu/slider dropdown check (`MenuShowTest.exe`), and rendered pill visual checks (`render_check3.png`–`render_check5.png`). Mac CI not yet run.
 - **2026-12-01, agy/Hydrogen:** Added `Show → Hide when limits reached` (`HideWhenLimitReached` setting, off by default) on both Windows (`SetWindowPos` `SWP_HIDEWINDOW`/`SWP_SHOWWINDOW` + `resetUiTimer`) and macOS (`NSPanel.orderOut`/`orderFrontRegardless` + `resetUiTimer`), plus `EffectivePercent` reset handling in the tray/status bar. Merged `quiet-expired` → `main`, bumped `mac/Info.plist` to `1.3.2`, and published release `v1.3.2`.
 - **2026-12-01, OpenCode/Claude:** After a reboot the pill showed only "Login expired - open Claude Code" until OpenCode renewed the token. Added the snapshot cache plus a quiet dimmed render while `AuthExpired`, and 0% for windows already reset. Reviewed and kept the other session's Mac `.attrib` change. Verified on Windows with a fake `CLAUDE_CONFIG_DIR` + mock server (dimmed cache, instant recovery on credentials rewrite, 0% after reset). Verified in Mac CI (expired-cached screenshot). Pushed to branch `quiet-expired`, not merged.
 - **2026-11-29, (another session):** Unified the polling state machine (Windows + Mac), Retry-After/backoff, credential watchers, wake recovery, 5h label as reset time. Released v1.3.1.

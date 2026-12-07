@@ -1,11 +1,11 @@
 # Claude Usage Island
 
-A tiny always-on-top overlay for **Windows and macOS** that shows your Claude usage limits as a small pill you can place anywhere on screen.
+A tiny always-on-top overlay for **Windows and macOS** that shows your Claude and Google Antigravity (`agy`) usage limits as a small pill you can place anywhere on screen.
 
 ![Claude Usage Island](docs/screenshot.png)
 
-- **5h**: your current 5-hour session limit
-- **7d**: your weekly limit (plus per-model weekly limits when your plan reports them)
+- **Claude row** (orange tint): 5-hour session (`5h`) and 7-day weekly (`7d`, plus per-model weekly limits when reported)
+- **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): 5-hour (`5h`) and weekly (`7d`) usage converted to `% used`
 - Bars and numbers turn green → amber (50%+) → red (80%+)
 
 ## Download
@@ -34,7 +34,7 @@ Requires macOS 12 or later.
 
 ### Both
 
-You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and signed in with a Claude subscription. The app reuses that login.
+You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and signed in with a Claude subscription (and/or Google Antigravity CLI `agy` installed and signed in for the Antigravity row). The app reuses those logins.
 
 ## Usage
 
@@ -49,14 +49,14 @@ You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 Menu options:
 - **Lock position**: stops the pill from being dragged
 - **Style**: Island (labels + bars) or Number only, and Expand on hover
-- **Show**: choose which limits appear, **Countdown labels** (replace `5h` with its reset clock time, e.g. `2:00 AM`, and `7d` with time left until reset, e.g. `2d`), and **Hide when limits reached** (hide the pill while any shown limit is at 100%, then bring it back once it resets or drops below 100%; the tray/menu bar icon stays visible)
-- **Size**: Small / Medium / Large
+- **Show**: toggle **Claude** and **Antigravity (agy)** rows independently, choose which limit windows appear, **Countdown labels** (replace `7d` with time left until reset, e.g. `2d`, while keeping `5h` compact), and **Hide when limits reached** (hide any row whose shown limit reaches 100%, or hide the entire pill if all shown rows are at 100%, then bring them back once reset; the tray/menu bar icon stays visible)
+- **Size**: continuous scale slider from `50%` to `200%` (default `100%`, with a Reset button)
 - **Opacity**
 - **Refresh every**: 2 / 5 / 10 / 15 minutes (default 5)
 - **Click-through**: mouse clicks pass through the pill (use the tray or menu bar icon for the menu)
-- **Start with Windows** / **Open at Login** (Mac, macOS 13 or later): on by default. Turn it off once and it stays off.
+- **Start with Windows** / **Open at Login** (Mac, macOS 13 or later): on by default and stored in settings (`StartWithWindows` / `OpenAtLogin`), so it stays enabled on startup unless you turn it off in the menu or settings.
 
-The tray / menu bar icon shows a ring for your session usage (on Mac, with the percentage next to it) with a small amber badge dot when showing stale data, and its tooltip lists both limits with reset times.
+The tray / menu bar icon shows a ring for your session usage (dual concentric rings when both Claude and Antigravity are shown; on Mac, with the percentage(s) next to it) with a small amber badge dot when showing stale data, and its tooltip lists limits with reset times.
 
 If the numbers can't be updated, the last values stay on screen with the reason in amber, e.g. *Offline* or *Login expired*.
 
@@ -75,6 +75,8 @@ It then calls the same usage endpoint Claude Code uses (`https://api.anthropic.c
 - **Read-only:** it never writes the credentials or refreshes the token, so it can't interfere with your Claude Code login.
 - **Talks only to Anthropic:** the token is sent only to `api.anthropic.com`. There's no telemetry and no other network traffic.
 - **Unofficial:** that endpoint isn't a public, documented API and could change.
+
+For Antigravity, when `agy` is installed (`%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, or `PATH` on macOS), the app polls `agy usage --output-format json` (read-only) and converts `remaining_fraction` to `% used` (`(1 - remaining_fraction) * 100`).
 
 Settings are stored in `%APPDATA%\ClaudeUsageIsland\settings.ini` on Windows and in the app's preferences on Mac (`defaults read io.github.jstruv-bot.ClaudeUsageIsland`).
 

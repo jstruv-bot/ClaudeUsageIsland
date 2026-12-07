@@ -13,8 +13,9 @@ final class Settings {
 
     init() {
         d.register(defaults: [
-            "Style": "Island", "Size": "Medium",
+            "Style": "Island",
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true,
+            "ShowClaude": true,
             "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
             "HideWhenLimitReached": false,
@@ -22,10 +23,31 @@ final class Settings {
     }
 
     var style: String { get { d.string(forKey: "Style") ?? "Island" } set { d.set(newValue, forKey: "Style") } }
-    var size: String { get { d.string(forKey: "Size") ?? "Medium" } set { d.set(newValue, forKey: "Size") } }
+    var sizePercent: Int {
+        get {
+            if let num = d.object(forKey: "SizePercent") as? NSNumber {
+                return max(50, min(200, num.intValue))
+            }
+            if let legacy = d.string(forKey: "Size") {
+                if legacy == "Small" { return 85 }
+                if legacy == "Large" { return 130 }
+            }
+            return 100
+        }
+        set { d.set(max(50, min(200, newValue)), forKey: "SizePercent") }
+    }
     var showSession: Bool { get { d.bool(forKey: "ShowSession") } set { d.set(newValue, forKey: "ShowSession") } }
     var showWeekly: Bool { get { d.bool(forKey: "ShowWeekly") } set { d.set(newValue, forKey: "ShowWeekly") } }
     var showModels: Bool { get { d.bool(forKey: "ShowModels") } set { d.set(newValue, forKey: "ShowModels") } }
+    var showClaude: Bool { get { d.bool(forKey: "ShowClaude") } set { d.set(newValue, forKey: "ShowClaude") } }
+    var showAntigravity: Bool? {
+        get { d.object(forKey: "ShowAntigravity") as? Bool }
+        set {
+            if let v = newValue { d.set(v, forKey: "ShowAntigravity") }
+            else { d.removeObject(forKey: "ShowAntigravity") }
+        }
+    }
+    func effectiveShowAntigravity() -> Bool { showAntigravity ?? (AgyClient.resolveBinary() != nil) }
     var opacity: Int { get { max(20, min(100, d.integer(forKey: "Opacity"))) } set { d.set(newValue, forKey: "Opacity") } }
     var refreshSeconds: Int { get { max(120, d.integer(forKey: "RefreshSeconds")) } set { d.set(newValue, forKey: "RefreshSeconds") } }
     var clickThrough: Bool { get { d.bool(forKey: "ClickThrough") } set { d.set(newValue, forKey: "ClickThrough") } }
@@ -34,6 +56,13 @@ final class Settings {
     var countdownLabels: Bool { get { d.bool(forKey: "CountdownLabels") } set { d.set(newValue, forKey: "CountdownLabels") } }
     var hideWhenLimitReached: Bool { get { d.bool(forKey: "HideWhenLimitReached") } set { d.set(newValue, forKey: "HideWhenLimitReached") } }
     var autostartConfigured: Bool { get { d.bool(forKey: "AutostartConfigured") } set { d.set(newValue, forKey: "AutostartConfigured") } }
+    var openAtLogin: Bool? {
+        get { d.object(forKey: "OpenAtLogin") as? Bool }
+        set {
+            if let v = newValue { d.set(v, forKey: "OpenAtLogin") }
+            else { d.removeObject(forKey: "OpenAtLogin") }
+        }
+    }
 
     // Anchor point of the collapsed pill: its left/center/right edge (by screen third) and top/bottom edge (by half).
     var position: NSPoint? {
@@ -55,6 +84,37 @@ final class Settings {
 
 // MARK: - Usage API
 
+enum ProviderId {
+    case claude
+    case antigravity
+}
+
+struct ProviderProfile {
+    let id: ProviderId
+    let name: String
+    let usesCredWatcher: Bool
+    let loadingMessage: String
+    let missingAuthMessage: String
+    let expiredAuthMessage: String
+    let missingBinaryMessage: String?
+    let missingBinaryBadge: String?
+
+    static let claude = ProviderProfile(
+        id: .claude, name: "Claude", usesCredWatcher: true,
+        loadingMessage: "Claude usage...",
+        missingAuthMessage: "Sign in to Claude Code first",
+        expiredAuthMessage: "Login expired - open Claude Code",
+        missingBinaryMessage: nil, missingBinaryBadge: nil)
+
+    static let antigravity = ProviderProfile(
+        id: .antigravity, name: "Antigravity", usesCredWatcher: false,
+        loadingMessage: "Antigravity usage...",
+        missingAuthMessage: "Sign in to Antigravity (agy)",
+        expiredAuthMessage: "agy login expired",
+        missingBinaryMessage: "agy CLI not found",
+        missingBinaryBadge: "No agy")
+}
+
 struct UsageWindow {
     let key: String
     let short: String
@@ -71,19 +131,21 @@ struct Snapshot {
 // Last good numbers, so the pill has something to show after a restart while the login is still expired.
 // Holds only percentages and reset times, never the token.
 enum SnapshotCache {
-    private static let key = "LastUsage"
+    private static func key(for provider: ProviderId) -> String {
+        provider == .antigravity ? "LastUsageAgy" : "LastUsage"
+    }
 
-    static func save(_ snap: Snapshot) {
+    static func save(_ provider: ProviderId, _ snap: Snapshot) {
         let wins: [[String: Any]] = snap.windows.map { w in
             var d: [String: Any] = ["key": w.key, "short": w.short, "long": w.long, "percent": w.percent]
             if let r = w.resets { d["resets"] = r.timeIntervalSince1970 }
             return d
         }
-        UserDefaults.standard.set(["fetched": snap.fetched.timeIntervalSince1970, "windows": wins], forKey: key)
+        UserDefaults.standard.set(["fetched": snap.fetched.timeIntervalSince1970, "windows": wins], forKey: key(for: provider))
     }
 
-    static func load() -> Snapshot? {
-        guard let d = UserDefaults.standard.dictionary(forKey: key),
+    static func load(_ provider: ProviderId) -> Snapshot? {
+        guard let d = UserDefaults.standard.dictionary(forKey: key(for: provider)),
               let fetched = d["fetched"] as? Double,
               let raw = d["windows"] as? [[String: Any]] else { return nil }
         let wins: [UsageWindow] = raw.compactMap { w in
@@ -118,6 +180,9 @@ enum UsageErrorKind {
     case offline
     case parseError
     case emptyWindows
+    case binaryNotFound
+    case timedOut
+    case cliError
 }
 
 struct FetchOutcome {
@@ -127,12 +192,14 @@ struct FetchOutcome {
     var snapshot: Snapshot? = nil
     var errorKind: UsageErrorKind = .none
     var statusCode: Int = 0
+    var errorDetail: String? = nil
     var retryAfterUtc: Date? = nil
     var credFingerprint: String? = nil
     var credMtimeUtc: Date? = nil
 }
 
 struct UsageState {
+    let profile: ProviderProfile
     var phase: UsagePhase = .loading
     var snapshot: Snapshot? = nil
     var errorKind: UsageErrorKind = .none
@@ -149,6 +216,10 @@ struct UsageState {
     var lastCredFingerprint: String? = nil
     var lastCredMtimeUtc: Date? = nil
     var shuttingDown: Bool = false
+
+    init(profile: ProviderProfile) {
+        self.profile = profile
+    }
 
     var isFetching: Bool { inFlightGeneration != 0 }
 
@@ -222,9 +293,24 @@ enum UsageStateMachine {
 
     static func onAppLaunched(_ s: inout UsageState, nowUtc: Date) -> StateEffects {
         var fx = StateEffects()
+        s.shuttingDown = false
         s.phase = .loading
-        fx.startCredWatch = true
+        if s.profile.usesCredWatcher { fx.startCredWatch = true }
         beginFetch(&s, &fx, nowUtc: nowUtc, localOnlyFp: nil, skipExpiryCheck: false, countAsRequest: true)
+        fx.renderUi = true
+        return fx
+    }
+
+    static func onProviderDisabled(_ s: inout UsageState) -> StateEffects {
+        var fx = StateEffects()
+        if s.inFlightGeneration != 0 {
+            fx.cancelInFlight = true
+            fx.cancelGeneration = s.inFlightGeneration
+            s.inFlightGeneration = 0
+        }
+        s.nextFetchUtc = nil
+        fx.stopPollTimer = true
+        if s.profile.usesCredWatcher { fx.stopCredWatch = true }
         fx.renderUi = true
         return fx
     }
@@ -237,8 +323,8 @@ enum UsageStateMachine {
             return fx
         }
         let authPaused = s.phase == .authExpired || s.phase == .unauthenticated
-        let localOnlyFp = authPaused ? s.lastCredFingerprint : nil
-        if authPaused { fx.startCredWatch = true }
+        let localOnlyFp = (authPaused && s.profile.usesCredWatcher) ? s.lastCredFingerprint : nil
+        if authPaused && s.profile.usesCredWatcher { fx.startCredWatch = true }
         beginFetch(&s, &fx, nowUtc: nowUtc, localOnlyFp: localOnlyFp, skipExpiryCheck: false, countAsRequest: !authPaused)
         if !authPaused { fx.renderUi = true }
         return fx
@@ -286,7 +372,7 @@ enum UsageStateMachine {
             return fx
         }
         if s.phase == .authExpired || s.phase == .unauthenticated {
-            fx.startCredWatch = true
+            if s.profile.usesCredWatcher { fx.startCredWatch = true }
             beginFetch(&s, &fx, nowUtc: nowUtc, localOnlyFp: nil, skipExpiryCheck: false, countAsRequest: false)
             fx.renderUi = true
             return fx
@@ -358,8 +444,25 @@ enum UsageStateMachine {
             s.phase = .unauthenticated
             s.snapshot = nil
             s.errorKind = .missingCredentials
-            s.errorMessage = "Sign in to Claude Code first"
+            s.errorMessage = s.profile.missingAuthMessage
             s.errorBadge = "Sign in"
+            s.consecutiveFailures = 0
+            s.rateLimitStreak = 0
+            s.retryAfterUtc = nil
+            s.lastCredFingerprint = nil
+            s.lastCredMtimeUtc = nil
+            let next = nowUtc.addingTimeInterval(authSafetyPollSeconds)
+            s.nextFetchUtc = next
+            fx.schedulePollAtUtc = next
+            fx.renderUi = true
+            return fx
+
+        case .binaryNotFound:
+            s.phase = .unauthenticated
+            s.snapshot = nil
+            s.errorKind = .binaryNotFound
+            s.errorMessage = s.profile.missingBinaryMessage ?? "\(s.profile.name) not found"
+            s.errorBadge = s.profile.missingBinaryBadge ?? "Missing"
             s.consecutiveFailures = 0
             s.rateLimitStreak = 0
             s.retryAfterUtc = nil
@@ -375,7 +478,7 @@ enum UsageStateMachine {
             s.phase = .authExpired
             // Preserve last good snapshot per HANDOFF.md so the pill keeps showing numbers + "Login expired".
             s.errorKind = .authExpired
-            s.errorMessage = "Login expired - open Claude Code"
+            s.errorMessage = s.profile.expiredAuthMessage
             s.errorBadge = "Login expired"
             s.consecutiveFailures = 0
             s.retryAfterUtc = nil
@@ -422,6 +525,12 @@ enum UsageStateMachine {
             case .keychainLocked:
                 s.errorMessage = "Keychain locked"
                 s.errorBadge = "Keychain"
+            case .timedOut:
+                s.errorMessage = "\(s.profile.name) timed out"
+                s.errorBadge = "Timeout"
+            case .cliError:
+                s.errorMessage = outcome.errorDetail ?? "\(s.profile.name) error \(outcome.statusCode)"
+                s.errorBadge = "agy err"
             default:
                 s.errorMessage = "Offline"
                 s.errorBadge = "Offline"
@@ -450,7 +559,7 @@ enum UsageStateMachine {
         }
         s.nextFetchUtc = nil
         fx.stopAllTimers = true
-        fx.stopCredWatch = true
+        if s.profile.usesCredWatcher { fx.stopCredWatch = true }
         return fx
     }
 }
@@ -784,7 +893,7 @@ enum UsageClient {
         snap.windows.append(UsageWindow(key: key, short: short, long: long, percent: pct, resets: resets))
     }
 
-    private static func parseDate(_ s: String) -> Date? {
+    static func parseDate(_ s: String) -> Date? {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let d = f.date(from: s) { return d }
@@ -795,13 +904,260 @@ enum UsageClient {
     }
 }
 
+// MARK: - Antigravity Client
+
+enum AgyClient {
+    private static let agyQueue = DispatchQueue(label: "io.github.jstruv-bot.ClaudeUsageIsland.agy", qos: .utility)
+    private static let timeoutSeconds: TimeInterval = 20.0
+
+    private final class ProcBox: @unchecked Sendable {
+        let lock = NSLock()
+        var proc: Process?
+        var cancelled = false
+        var timedOut = false
+        var done = false
+    }
+
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    static func resolveBinary() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let cmd = env["CLAUDE_USAGE_ISLAND_AGY_CMD"], !cmd.isEmpty { return cmd }
+        let fm = FileManager.default
+        if let bin = env["CLAUDE_USAGE_ISLAND_AGY_BIN"], !bin.isEmpty {
+            return fm.isExecutableFile(atPath: bin) ? bin : nil
+        }
+        var candidates: [String] = [
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            NSHomeDirectory() + "/.local/bin/agy"
+        ]
+        if let pathEnv = env["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append(String(dir) + "/agy")
+            }
+        }
+        for c in candidates where fm.isExecutableFile(atPath: c) { return c }
+        return nil
+    }
+
+    private static func classifyFailure(_ text: String) -> UsageErrorKind {
+        let s = text.lowercased()
+        if s.contains("not logged in") || s.contains("unauthenticated") || s.contains("login required") || s.contains("sign in") {
+            return .missingCredentials
+        }
+        if s.contains("expired") || s.contains("unauthorized") || s.contains("401") || s.contains("403") || s.contains("re-authenticate") {
+            return .authExpired
+        }
+        if s.contains("429") || s.contains("rate limit") || s.contains("too many requests") || s.contains("resource_exhausted") {
+            return .rateLimited
+        }
+        if s.contains("network") || s.contains("offline") || s.contains("dns") || s.contains("econnrefused") || s.contains("dial tcp") || s.contains("connection") {
+            return .offline
+        }
+        return .cliError
+    }
+
+    private static func bucketRank(_ b: [String: Any]) -> Int {
+        let w = (b["window"] as? String ?? "").lowercased()
+        if w == "5h" { return 0 }
+        if w == "weekly" { return 1 }
+        return 2
+    }
+
+    private static func firstToken(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "Model" }
+        return t.split(separator: " ").first.map(String.init) ?? t
+    }
+
+    static func parseAgyJson(_ outcome: FetchOutcome, data: Data) -> FetchOutcome {
+        var out = outcome
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            out.errorKind = .parseError
+            return out
+        }
+        if let st = root["status"] as? String, st.caseInsensitiveCompare("SUCCESS") != .orderedSame {
+            let msg = ((root["response"] as? String) ?? "") + "\n" + ((root["error"] as? String) ?? "")
+            out.errorKind = classifyFailure(msg + "\n" + st)
+            if msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                out.errorDetail = "agy status \(st)"
+            }
+            return out
+        }
+        guard let cmd = root["command"] as? [String: Any],
+              let cmdData = cmd["data"] as? [String: Any],
+              let groups = cmdData["groups"] as? [[String: Any]] else {
+            out.errorKind = .parseError
+            return out
+        }
+        if groups.isEmpty {
+            out.errorKind = .emptyWindows
+            return out
+        }
+
+        let primaryIdx = groups.firstIndex { (($0["name"] as? String) ?? "").range(of: "gemini", options: .caseInsensitive) != nil } ?? 0
+        var order = [primaryIdx]
+        for gi in groups.indices where gi != primaryIdx { order.append(gi) }
+
+        var snap = Snapshot(windows: [], fetched: Date())
+        for (oi, gi) in order.enumerated() {
+            let g = groups[gi]
+            let gName = (g["name"] as? String) ?? "Group \(gi + 1)"
+            guard let rawBuckets = g["buckets"] as? [[String: Any]] else { continue }
+            let sorted = rawBuckets.enumerated().sorted { lhs, rhs in
+                let r1 = bucketRank(lhs.element), r2 = bucketRank(rhs.element)
+                return r1 != r2 ? r1 < r2 : lhs.offset < rhs.offset
+            }.map { $0.element }
+
+            let isPrimary = (oi == 0)
+            for (bi, b) in sorted.enumerated() {
+                guard let num = b["remaining_fraction"] as? NSNumber,
+                      CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { continue }
+                let pct = max(0.0, min(100.0, (1.0 - num.doubleValue) * 100.0))
+                let win = (b["window"] as? String) ?? ""
+                let winLow = win.lowercased()
+                let bId = (b["id"] as? String) ?? "\(gi)_\(bi)"
+                let resets = (b["reset_time"] as? String).flatMap { UsageClient.parseDate($0) }
+
+                let key: String, short: String, long: String
+                if isPrimary && winLow == "5h" {
+                    key = "five_hour"; short = "5h"; long = "Session (5h)"
+                } else if isPrimary && winLow == "weekly" {
+                    key = "seven_day"; short = "7d"; long = "Weekly"
+                } else {
+                    let shortWin = winLow == "5h" ? "5h" : winLow == "weekly" ? "7d" : (win.isEmpty ? "limit" : win)
+                    key = "agy_model_" + bId
+                    short = firstToken(gName) + " " + shortWin
+                    long = "\(gName) (\(shortWin))"
+                }
+                snap.windows.append(UsageWindow(key: key, short: short, long: long, percent: pct, resets: resets))
+            }
+        }
+        if snap.windows.isEmpty {
+            out.errorKind = .emptyWindows
+            return out
+        }
+        out.success = true
+        out.snapshot = snap
+        return out
+    }
+
+    static func fetch(generation: UInt64) async -> FetchOutcome {
+        var out = FetchOutcome(generation: generation)
+        let env = ProcessInfo.processInfo.environment
+        let cmdEnv = env["CLAUDE_USAGE_ISLAND_AGY_CMD"]
+        let bin = (cmdEnv?.isEmpty ?? true) ? resolveBinary() : nil
+        if (cmdEnv?.isEmpty ?? true) && bin == nil {
+            out.errorKind = .binaryNotFound
+            return out
+        }
+
+        let box = ProcBox()
+        let result: (status: Int32, stdout: Data, stderr: Data, cancelled: Bool, timedOut: Bool, launchErr: Bool) =
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    agyQueue.async {
+                        box.lock.lock()
+                        if box.cancelled || Task.isCancelled {
+                            box.done = true; box.lock.unlock()
+                            cont.resume(returning: (0, Data(), Data(), true, false, false))
+                            return
+                        }
+                        let p = Process()
+                        if let cmd = cmdEnv, !cmd.isEmpty {
+                            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                            p.arguments = ["-c", cmd]
+                        } else {
+                            p.executableURL = URL(fileURLWithPath: bin!)
+                            p.arguments = ["usage", "--output-format", "json"]
+                        }
+                        let outPipe = Pipe(), errPipe = Pipe()
+                        p.standardOutput = outPipe
+                        p.standardError = errPipe
+                        box.proc = p
+                        box.lock.unlock()
+
+                        do { try p.run() } catch {
+                            box.lock.lock()
+                            box.proc = nil; box.done = true
+                            let wasC = box.cancelled
+                            box.lock.unlock()
+                            cont.resume(returning: (0, Data(), Data(), wasC, false, true))
+                            return
+                        }
+
+                        let timeoutItem = DispatchWorkItem {
+                            box.lock.lock()
+                            let shouldKill = !box.done
+                            if shouldKill { box.timedOut = true }
+                            let proc = box.proc
+                            box.lock.unlock()
+                            if shouldKill, let pr = proc {
+                                pr.terminate()
+                                let pid = pr.processIdentifier
+                                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                                    if pr.isRunning { kill(pid, SIGKILL) }
+                                }
+                            }
+                        }
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+                        // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
+                        let errBox = DataBox()
+                        let grp = DispatchGroup()
+                        grp.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                            grp.leave()
+                        }
+                        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        grp.wait()
+                        let errData = errBox.data
+                        p.waitUntilExit()
+                        timeoutItem.cancel()
+
+                        box.lock.lock()
+                        box.proc = nil; box.done = true
+                        let wasC = box.cancelled, wasT = box.timedOut
+                        box.lock.unlock()
+                        cont.resume(returning: (p.terminationStatus, outData, errData, wasC, wasT, false))
+                    }
+                }
+            } onCancel: {
+                box.lock.lock()
+                box.cancelled = true
+                let proc = box.proc
+                box.lock.unlock()
+                proc?.terminate()
+            }
+
+        if result.cancelled { out.cancelled = true; return out }
+        if result.timedOut { out.errorKind = .timedOut; return out }
+        if result.launchErr { out.errorKind = .binaryNotFound; return out }
+        if result.status != 0 {
+            let combined = (String(data: result.stderr, encoding: .utf8) ?? "") + "\n" +
+                           (String(data: result.stdout, encoding: .utf8) ?? "")
+            out.errorKind = classifyFailure(combined)
+            out.statusCode = Int(result.status)
+            return out
+        }
+        return parseAgyJson(out, data: result.stdout)
+    }
+}
+
 // MARK: - Helpers
 
 let bgColor = NSColor(srgbRed: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 236 / 255)
-let borderColor = NSColor(white: 1, alpha: 46 / 255)
+let dividerColor = NSColor(white: 1, alpha: 34 / 255)
 let dimColor = NSColor(srgbRed: 161 / 255, green: 161 / 255, blue: 170 / 255, alpha: 1)
 let trackColor = NSColor(srgbRed: 60 / 255, green: 60 / 255, blue: 66 / 255, alpha: 1)
 let accentColor = NSColor(srgbRed: 217 / 255, green: 119 / 255, blue: 87 / 255, alpha: 1)
+let claudeTint = NSColor(srgbRed: 217 / 255, green: 119 / 255, blue: 87 / 255, alpha: 34 / 255)
+let agyAccent = NSColor(srgbRed: 52 / 255, green: 199 / 255, blue: 123 / 255, alpha: 1)
+let agyTint = NSColor(srgbRed: 52 / 255, green: 168 / 255, blue: 83 / 255, alpha: 30 / 255)
 let green = NSColor(srgbRed: 74 / 255, green: 222 / 255, blue: 128 / 255, alpha: 1)
 let amber = NSColor(srgbRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1)
 let red = NSColor(srgbRed: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 1)
@@ -870,11 +1226,64 @@ final class ActionItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
+final class SliderMenuView: NSView {
+    private let slider: NSSlider
+    private let label: NSTextField
+    private let onChange: (Int) -> Void
+
+    init(value: Int, minVal: Int, maxVal: Int, onChange: @escaping (Int) -> Void) {
+        self.onChange = onChange
+        self.slider = NSSlider(value: Double(value), minValue: Double(minVal), maxValue: Double(maxVal), target: nil, action: nil)
+        self.label = NSTextField(labelWithString: "\(value)%")
+        super.init(frame: NSRect(x: 0, y: 0, width: 214, height: 30))
+
+        slider.isContinuous = true
+        slider.target = self
+        slider.action = #selector(sliderChanged(_:))
+        slider.frame = NSRect(x: 14, y: 5, width: 144, height: 20)
+        addSubview(slider)
+
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        label.alignment = .right
+        label.frame = NSRect(x: 162, y: 6, width: 40, height: 18)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func sliderChanged(_ sender: NSSlider) {
+        let v = Int(sender.doubleValue.rounded())
+        label.stringValue = "\(v)%"
+        onChange(v)
+    }
+}
+
+// MARK: - Brand icons (tight-cropped 64x64 PNGs from official Claude & Antigravity assets)
+
+let claudeIconImg: NSImage? = Data(base64Encoded: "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").flatMap { NSImage(data: $0) }
+let agyIconImg: NSImage? = Data(base64Encoded: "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").flatMap { NSImage(data: $0) }
+
+func drawProviderIcon(_ img: NSImage?, cx: CGFloat, cy: CGFloat, size: CGFloat, alpha: CGFloat) {
+    guard let img = img else { return }
+    let rect = NSRect(x: cx - size / 2, y: cy - size / 2, width: size, height: size)
+    let ctx = NSGraphicsContext.current
+    let oldInterp = ctx?.imageInterpolation ?? .default
+    ctx?.imageInterpolation = .high
+    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)
+    ctx?.imageInterpolation = oldInterp
+}
+
 // MARK: - Island view
+
+struct RowBand {
+    let rect: NSRect
+    let tint: NSColor
+}
 
 final class IslandView: NSView {
     weak var controller: AppController?
     var ops: [() -> Void] = []
+    var bands: [RowBand] = []
     var radius: CGFloat = 15
 
     override var isFlipped: Bool { true }
@@ -887,9 +1296,24 @@ final class IslandView: NSView {
         let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
         bgColor.setFill()
         p.fill()
-        borderColor.setStroke()
-        p.lineWidth = 1
-        p.stroke()
+
+        NSGraphicsContext.saveGraphicsState()
+        p.addClip()
+        for band in bands {
+            band.tint.setFill()
+            band.rect.fill(using: .sourceOver)
+        }
+        if bands.count > 1 {
+            let splitY = round(bands[0].rect.maxY) + 0.5
+            let seam = NSBezierPath()
+            seam.move(to: NSPoint(x: 0.5, y: splitY))
+            seam.line(to: NSPoint(x: bounds.width - 0.5, y: splitY))
+            dividerColor.setStroke()
+            seam.lineWidth = 1
+            seam.stroke()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
         for op in ops { op() }
     }
 
@@ -909,7 +1333,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     let menu = NSMenu()
 
-    var state = UsageState()
+    var claudeState = UsageState(profile: .claude)
+    var agyState = UsageState(profile: .antigravity)
     var hovered = false
     var hoverTicks = 0
     var dragging = false
@@ -919,8 +1344,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var downMouse = NSPoint.zero
     var downOrigin = NSPoint.zero
 
-    var inFlightTask: Task<Void, Never>?
-    var pollTimer: Timer?
+    var claudeTask: Task<Void, Never>?
+    var agyTask: Task<Void, Never>?
+    var claudePollTimer: Timer?
+    var agyPollTimer: Timer?
     var uiTimer: Timer?
     var hoverTimer: Timer?
     var credDebounceTimer: Timer?
@@ -928,18 +1355,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var dirSource: DispatchSourceFileSystemObject?
     var fileSource: DispatchSourceFileSystemObject?
 
+    private func providerEnabled(_ id: ProviderId) -> Bool {
+        id == .antigravity ? st.effectiveShowAntigravity() : st.showClaude
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
         if !others.isEmpty { NSApp.terminate(nil); return }
 
-        // Open at Login is on by default; after the first run, respect whatever the user chose.
-        if !st.autostartConfigured {
-            if #available(macOS 13.0, *) { try? SMAppService.mainApp.register() }
+        // Always open at login unless disabled in settings.
+        if #available(macOS 13.0, *) {
+            let status = SMAppService.mainApp.status
+            if st.openAtLogin == nil {
+                st.openAtLogin = (st.autostartConfigured && status != .enabled) ? false : true
+                st.autostartConfigured = true
+            }
+            if st.openAtLogin ?? true {
+                if status != .enabled { try? SMAppService.mainApp.register() }
+            } else if status == .enabled {
+                try? SMAppService.mainApp.unregister()
+            }
+        } else if !st.autostartConfigured {
             st.autostartConfigured = true
         }
 
-        state.snapshot = SnapshotCache.load()
+        claudeState.snapshot = SnapshotCache.load(.claude)
+        agyState.snapshot = SnapshotCache.load(.antigravity)
 
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -968,7 +1410,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         render()
         updateStatusItem()
-        applyEffects(UsageStateMachine.onAppLaunched(&state, nowUtc: Date()))
+        let now = Date()
+        if providerEnabled(.claude) {
+            applyEffects(.claude, UsageStateMachine.onAppLaunched(&claudeState, nowUtc: now))
+        }
+        if providerEnabled(.antigravity) {
+            applyEffects(.antigravity, UsageStateMachine.onAppLaunched(&agyState, nowUtc: now))
+        }
 
         let ui = Timer(timeInterval: 30, target: self, selector: #selector(uiTick), userInfo: nil, repeats: true)
         RunLoop.main.add(ui, forMode: .common)
@@ -982,46 +1430,71 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        applyEffects(UsageStateMachine.onShutdown(&state))
+        applyEffects(.claude, UsageStateMachine.onShutdown(&claudeState))
+        applyEffects(.antigravity, UsageStateMachine.onShutdown(&agyState))
     }
 
     // MARK: data & state machine shell
 
     @objc func refreshNow() {
-        applyEffects(UsageStateMachine.onManualRefresh(&state, nowUtc: Date()))
+        let now = Date()
+        if providerEnabled(.claude) {
+            applyEffects(.claude, UsageStateMachine.onManualRefresh(&claudeState, nowUtc: now))
+        }
+        if providerEnabled(.antigravity) {
+            applyEffects(.antigravity, UsageStateMachine.onManualRefresh(&agyState, nowUtc: now))
+        }
     }
 
     @objc func onWake() {
-        applyEffects(UsageStateMachine.onSystemWake(&state, nowUtc: Date(), refreshSeconds: st.refreshSeconds))
+        let now = Date()
+        if providerEnabled(.claude) {
+            applyEffects(.claude, UsageStateMachine.onSystemWake(&claudeState, nowUtc: now, refreshSeconds: st.refreshSeconds))
+        }
+        if providerEnabled(.antigravity) {
+            applyEffects(.antigravity, UsageStateMachine.onSystemWake(&agyState, nowUtc: now, refreshSeconds: st.refreshSeconds))
+        }
     }
 
     @objc func uiTick() {
-        applyEffects(UsageStateMachine.onUiClockTick())
+        applyEffects(.claude, UsageStateMachine.onUiClockTick())
     }
 
-    private func scheduleOneShotPoll(at targetUtc: Date) {
-        pollTimer?.invalidate()
+    private func scheduleOneShotPoll(for id: ProviderId, at targetUtc: Date) {
+        if id == .claude { claudePollTimer?.invalidate(); claudePollTimer = nil }
+        else { agyPollTimer?.invalidate(); agyPollTimer = nil }
         let delay = max(0.1, targetUtc.timeIntervalSinceNow)
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.pollTimer = nil
-                self.applyEffects(UsageStateMachine.onPollTimerFired(&self.state, nowUtc: Date()))
+                if id == .claude {
+                    self.claudePollTimer = nil
+                    if self.providerEnabled(.claude) {
+                        self.applyEffects(.claude, UsageStateMachine.onPollTimerFired(&self.claudeState, nowUtc: Date()))
+                    }
+                } else {
+                    self.agyPollTimer = nil
+                    if self.providerEnabled(.antigravity) {
+                        self.applyEffects(.antigravity, UsageStateMachine.onPollTimerFired(&self.agyState, nowUtc: Date()))
+                    }
+                }
             }
         }
         RunLoop.main.add(t, forMode: .common)
-        pollTimer = t
+        if id == .claude { claudePollTimer = t } else { agyPollTimer = t }
     }
 
     private func scheduleCredDebounce() {
-        guard !state.shuttingDown else { return }
+        guard !claudeState.shuttingDown else { return }
         credDebounceTimer?.invalidate()
         let t = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.credDebounceTimer = nil
                 self.ensureFileWatcher()
-                self.applyEffects(UsageStateMachine.onCredentialsChanged(&self.state, nowUtc: Date()))
+                if self.providerEnabled(.claude) {
+                    self.applyEffects(.claude, UsageStateMachine.onCredentialsChanged(&self.claudeState, nowUtc: Date()))
+                }
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -1029,7 +1502,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func ensureFileWatcher() {
-        guard !state.shuttingDown, fileSource == nil else { return }
+        guard !claudeState.shuttingDown, fileSource == nil else { return }
         let filePath = UsageClient.configDir() + "/.credentials.json"
         let fd = open(filePath, O_EVTONLY)
         guard fd >= 0 else { return }
@@ -1053,7 +1526,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func ensureCredWatcher() {
-        guard !state.shuttingDown else { return }
+        guard !claudeState.shuttingDown else { return }
         if dirSource == nil {
             let dir = UsageClient.configDir()
             let fd = open(dir, O_EVTONLY)
@@ -1082,46 +1555,63 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fileSource = nil
     }
 
-    private func startWorkerFetch(generation: UInt64, localOnlyFp: String?, skipExpiryCheck: Bool) {
-        inFlightTask?.cancel()
-        inFlightTask = Task(priority: .utility) { [weak self] in
-            let outcome = await UsageClient.fetch(generation: generation, localOnlyFp: localOnlyFp, skipExpiryCheck: skipExpiryCheck)
-            guard let self = self, !self.state.shuttingDown else { return }
-            self.applyEffects(UsageStateMachine.onFetchCompleted(&self.state, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
-            if outcome.success, let snap = outcome.snapshot, self.state.snapshot?.fetched == snap.fetched { SnapshotCache.save(snap) }
+    private func startWorkerFetch(for id: ProviderId, generation: UInt64, localOnlyFp: String?, skipExpiryCheck: Bool) {
+        if id == .claude {
+            claudeTask?.cancel()
+            claudeTask = Task(priority: .utility) { [weak self] in
+                let outcome = await UsageClient.fetch(generation: generation, localOnlyFp: localOnlyFp, skipExpiryCheck: skipExpiryCheck)
+                guard let self = self, !self.claudeState.shuttingDown else { return }
+                self.applyEffects(.claude, UsageStateMachine.onFetchCompleted(&self.claudeState, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
+                if outcome.success, let snap = outcome.snapshot, self.claudeState.snapshot?.fetched == snap.fetched {
+                    SnapshotCache.save(.claude, snap)
+                }
+            }
+        } else {
+            agyTask?.cancel()
+            agyTask = Task(priority: .utility) { [weak self] in
+                let outcome = await AgyClient.fetch(generation: generation)
+                guard let self = self, !self.agyState.shuttingDown else { return }
+                self.applyEffects(.antigravity, UsageStateMachine.onFetchCompleted(&self.agyState, nowUtc: Date(), refreshSeconds: self.st.refreshSeconds, outcome: outcome))
+                if outcome.success, let snap = outcome.snapshot, self.agyState.snapshot?.fetched == snap.fetched {
+                    SnapshotCache.save(.antigravity, snap)
+                }
+            }
         }
     }
 
-    private func applyEffects(_ fx: StateEffects) {
+    private func applyEffects(_ id: ProviderId, _ fx: StateEffects) {
+        let shuttingDown = (id == .claude) ? claudeState.shuttingDown : agyState.shuttingDown
         if fx.cancelInFlight {
-            inFlightTask?.cancel()
-            inFlightTask = nil
+            if id == .claude { claudeTask?.cancel(); claudeTask = nil }
+            else { agyTask?.cancel(); agyTask = nil }
         }
         if fx.stopAllTimers {
-            pollTimer?.invalidate(); pollTimer = nil
+            claudePollTimer?.invalidate(); claudePollTimer = nil
+            agyPollTimer?.invalidate(); agyPollTimer = nil
             uiTimer?.invalidate(); uiTimer = nil
             hoverTimer?.invalidate(); hoverTimer = nil
             credDebounceTimer?.invalidate(); credDebounceTimer = nil
             resetUiTimer?.invalidate(); resetUiTimer = nil
         } else if fx.stopPollTimer {
-            pollTimer?.invalidate(); pollTimer = nil
+            if id == .claude { claudePollTimer?.invalidate(); claudePollTimer = nil }
+            else { agyPollTimer?.invalidate(); agyPollTimer = nil }
         }
-        if fx.stopCredWatch { stopCredWatcher() }
-        if fx.startCredWatch { ensureCredWatcher() }
-        if let target = fx.schedulePollAtUtc, !state.shuttingDown {
-            scheduleOneShotPoll(at: target)
+        if fx.stopCredWatch && id == .claude { stopCredWatcher() }
+        if fx.startCredWatch && id == .claude { ensureCredWatcher() }
+        if let target = fx.schedulePollAtUtc, !shuttingDown, providerEnabled(id) {
+            scheduleOneShotPoll(for: id, at: target)
         }
-        if fx.startFetch && !state.shuttingDown {
-            startWorkerFetch(generation: fx.fetchGeneration, localOnlyFp: fx.localOnlyFingerprint, skipExpiryCheck: fx.skipExpiryCheck)
+        if fx.startFetch && !shuttingDown {
+            startWorkerFetch(for: id, generation: fx.fetchGeneration, localOnlyFp: fx.localOnlyFingerprint, skipExpiryCheck: fx.skipExpiryCheck)
         }
-        if fx.renderUi && !state.shuttingDown {
+        if fx.renderUi && !claudeState.shuttingDown && !agyState.shuttingDown {
             render()
             updateStatusItem()
         }
     }
 
-    func visibleWindows() -> [UsageWindow] {
-        guard let snap = state.snapshot else { return [] }
+    func visibleWindows(_ stState: UsageState) -> [UsageWindow] {
+        guard let snap = stState.snapshot else { return [] }
         return snap.windows.filter { w in
             switch w.key {
             case "five_hour": return st.showSession
@@ -1133,19 +1623,52 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: drawing
 
-    var scale: CGFloat { st.size == "Small" ? 0.85 : st.size == "Large" ? 1.3 : 1 }
+    var scale: CGFloat { CGFloat(st.sizePercent) / 100.0 }
 
-    func layout(expanded: Bool) -> (NSSize, [() -> Void]) {
+    private func providerLimitReached(_ stState: UsageState, _ nowUtc: Date) -> (Bool, Date?) {
+        guard st.hideWhenLimitReached else { return (false, nil) }
+        let wins = visibleWindows(stState)
+        if wins.isEmpty { return (false, nil) }
+        var reached = false
+        var earliestReset: Date? = nil
+        for w in wins {
+            if !isReset(w, nowUtc) && w.percent >= 100.0 {
+                reached = true
+                if let r = w.resets, (earliestReset == nil || r < earliestReset!) {
+                    earliestReset = r
+                }
+            }
+        }
+        return (reached, earliestReset)
+    }
+
+    private func activeVisibleRows(_ nowUtc: Date) -> (rows: [UsageState], allHidden: Bool, nextReset: Date?) {
+        var enabled: [UsageState] = []
+        if providerEnabled(.claude) { enabled.append(claudeState) }
+        if providerEnabled(.antigravity) { enabled.append(agyState) }
+        var visible: [UsageState] = []
+        var hiddenCount = 0
+        var nextReset: Date? = nil
+        for s in enabled {
+            let (reached, r) = providerLimitReached(s, nowUtc)
+            if reached {
+                hiddenCount += 1
+                if let r = r, (nextReset == nil || r < nextReset!) { nextReset = r }
+            } else {
+                visible.append(s)
+            }
+        }
+        let allHidden = !enabled.isEmpty && hiddenCount == enabled.count
+        return (visible, allHidden, nextReset)
+    }
+
+    private func anyRowHasWindows(_ rows: [UsageState]) -> Bool {
+        rows.contains { !visibleWindows($0).isEmpty }
+    }
+
+    func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], [() -> Void]) {
         let s = scale
-        let wins = visibleWindows()
         let island = expanded || st.style == "Island"
-        // While the login is expired (e.g. after a restart, until Claude Code/OpenCode renews it), show the last
-        // numbers dimmed with no badge; the menu and menu bar tooltip still say why.
-        let quiet = state.phase == .authExpired && state.snapshot != nil
-        let stale = state.snapshot != nil && state.errorBadge != nil && !quiet
-        let alpha: CGFloat = quiet ? 115 / 255 : 1
-        let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
-
         let fLabel = NSFont.systemFont(ofSize: 11 * s)
         let fPct = NSFont.systemFont(ofSize: 12.5 * s, weight: .semibold)
         let fBig = NSFont.systemFont(ofSize: 13.5 * s, weight: .semibold)
@@ -1161,84 +1684,180 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let padX: CGFloat = (island ? 12 : 10) * s
-        var h: CGFloat = (island ? (expanded ? 44 : 30) : 26) * s
-        var x = padX
-        let cy1 = expanded ? 16 * s : h / 2
-        let cy2 = 31 * s
+        let iconSize: CGFloat = (island ? 14 : 13) * s
+        let iconGap: CGFloat = 7 * s
         var ops: [() -> Void] = []
+        var bands: [RowBand] = []
+        var maxRowWidth: CGFloat = 0
+        var totalH: CGFloat = 0
 
-        if wins.isEmpty {
-            h = (island ? 30 : 26) * s
-            let msg = state.errorMessage ?? (state.snapshot == nil ? "Claude usage..." : "Nothing selected")
-            ops.append(text(msg, fLabel, state.errorMessage != nil ? amber : textColor, x, h / 2))
-            x += width(msg, fLabel)
+        if rows.isEmpty {
+            let rh: CGFloat = (island ? 30 : 26) * s
+            let msg = "Nothing selected"
+            ops.append(text(msg, fLabel, textColor, padX, rh / 2))
+            maxRowWidth = padX + width(msg, fLabel) + padX
+            totalH = rh
         } else {
             let gap: CGFloat = (island ? 14 : 12) * s
-            for (i, w) in wins.enumerated() {
-                // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
-                let wasReset = w.resets.map { $0.timeIntervalSinceNow <= 0 } ?? false
-                let percent = wasReset ? 0 : w.percent
-                let c = colorFor(percent).withAlphaComponent(alpha)
-                let pct = pctText(percent)
-                let startX = x
-                var countdownText: String? = nil
-                if st.countdownLabels, !wasReset, let r = w.resets {
-                    if w.key == "five_hour" { countdownText = resetTime(r) }
-                    else if w.key == "seven_day" { countdownText = countdown(r) }
-                }
-                if island {
-                    let label = countdownText ?? w.short
-                    let lw = width(label, fLabel), pw = width(pct, fPct)
-                    let bw = 34 * s, bh = 5 * s
-                    let bx = x + lw + 6 * s, px = bx + bw + 6 * s
-                    let frac = CGFloat(max(0, min(1, percent / 100)))
-                    ops.append(text(label, fLabel, dim, x, cy1))
-                    ops.append {
-                        track.setFill()
-                        NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: bw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
-                        if frac > 0 {
-                            c.setFill()
-                            let fw = max(bh, bw * frac)
-                            NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: fw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
-                        }
+            let bw: CGFloat = 34 * s, bh: CGFloat = 5 * s
+            let nowUtc = Date()
+            let rowWins = rows.map { visibleWindows($0) }
+            let maxCols = rowWins.map { $0.count }.max() ?? 0
+
+            // Pre-measure per-column widths across rows so bars, labels, and percentages align vertically.
+            var colLabelW = [CGFloat](repeating: 0, count: maxCols)
+            var colPctW = [CGFloat](repeating: 0, count: maxCols)
+            var colSubW = [CGFloat](repeating: 0, count: maxCols)
+            var colHasCd = [Bool](repeating: false, count: maxCols)
+
+            for wins in rowWins {
+                let rowExpanded = expanded && !wins.isEmpty
+                for (i, w) in wins.enumerated() {
+                    let wasReset = w.resets.map { $0 <= nowUtc } ?? false
+                    let percent = wasReset ? 0 : w.percent
+                    let pct = pctText(percent)
+                    var countdownText: String? = nil
+                    if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
+                        countdownText = countdown(r)
                     }
-                    ops.append(text(pct, fPct, c, px, cy1))
-                    var itemW = px + pw - x
-                    if expanded {
-                        var sub: String
-                        if let r = w.resets {
-                            if w.key == "five_hour" {
-                                sub = r.timeIntervalSinceNow <= 0 ? "resets now" : "resets at " + resetTime(r)
+                    colPctW[i] = max(colPctW[i], width(pct, island ? fPct : fBig))
+                    if island {
+                        let label = countdownText ?? w.short
+                        colLabelW[i] = max(colLabelW[i], width(label, fLabel))
+                        if rowExpanded {
+                            var sub: String
+                            if let r = w.resets {
+                                if w.key == "five_hour" {
+                                    sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
+                                } else {
+                                    sub = "resets in " + until(r)
+                                }
                             } else {
-                                sub = "resets in " + until(r)
+                                sub = w.long
                             }
-                        } else {
-                            sub = w.long
+                            if w.key != "five_hour" && w.key != "seven_day" {
+                                sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
+                            }
+                            colSubW[i] = max(colSubW[i], width(sub, fSmall))
                         }
-                        if w.key != "five_hour" && w.key != "seven_day" { sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub }
-                        ops.append(text(sub, fSmall, dim, x, cy2))
-                        itemW = max(itemW, width(sub, fSmall))
+                    } else if let cd = countdownText {
+                        colHasCd[i] = true
+                        colLabelW[i] = max(colLabelW[i], width(cd, fLabel))
                     }
-                    x = startX + itemW
-                } else {
-                    if let cd = countdownText {
-                        ops.append(text(cd, fLabel, dim, x, h / 2))
-                        x += width(cd, fLabel) + 5 * s
-                    }
-                    ops.append(text(pct, fBig, c, x, h / 2))
-                    x += width(pct, fBig)
                 }
-                if i < wins.count - 1 { x += gap }
             }
-            if stale, let note = state.errorBadge {
-                let nx = x + gap
-                ops.append(text(note, fLabel, amber, nx, island ? cy1 : h / 2))
-                x = nx + width(note, fLabel)
+            var colItemW = [CGFloat](repeating: 0, count: maxCols)
+            for i in 0..<maxCols {
+                if island {
+                    colItemW[i] = max(colLabelW[i] + 6 * s + bw + 6 * s + colPctW[i], colSubW[i])
+                } else {
+                    colItemW[i] = (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + colPctW[i]
+                }
+            }
+
+            for (ri, rowState) in rows.enumerated() {
+                let wins = rowWins[ri]
+                let rowExpanded = expanded && !wins.isEmpty
+                let rowTop = totalH
+                let rh: CGFloat = (island ? (rowExpanded ? 44 : 30) : 26) * s
+                let cy1 = rowTop + (rowExpanded ? 16 * s : rh / 2)
+                let cy2 = rowTop + 31 * s
+
+                // While login is expired, show last numbers dimmed with no badge; menu and menu bar tooltip still say why.
+                let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
+                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                let alpha: CGFloat = quiet ? 115 / 255 : 1
+                let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
+
+                let isAgy = rowState.profile.id == .antigravity
+                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: 0, height: rh), tint: isAgy ? agyTint : claudeTint))
+
+                var x = padX
+                let icx = x + iconSize / 2
+                let icy = cy1
+                let iconAlpha = alpha
+                ops.append {
+                    drawProviderIcon(isAgy ? agyIconImg : claudeIconImg, cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
+                }
+                x += iconSize + iconGap
+
+                if wins.isEmpty {
+                    let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
+                    ops.append(text(msg, fLabel, rowState.errorMessage != nil ? amber : textColor, x, cy1))
+                    x += width(msg, fLabel)
+                } else {
+                    for (i, w) in wins.enumerated() {
+                        // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
+                        let wasReset = w.resets.map { $0 <= nowUtc } ?? false
+                        let percent = wasReset ? 0 : w.percent
+                        let c = colorFor(percent).withAlphaComponent(alpha)
+                        let pct = pctText(percent)
+                        let startX = x
+                        var countdownText: String? = nil
+                        if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
+                            countdownText = countdown(r)
+                        }
+                        if island {
+                            let label = countdownText ?? w.short
+                            let pw = width(pct, fPct)
+                            let bx = x + colLabelW[i] + 6 * s
+                            let px = bx + bw + 6 * s + (colPctW[i] - pw)
+                            let frac = CGFloat(max(0, min(1, percent / 100)))
+                            ops.append(text(label, fLabel, dim, x, cy1))
+                            ops.append {
+                                track.setFill()
+                                NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: bw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
+                                if frac > 0 {
+                                    c.setFill()
+                                    let fw = max(bh, bw * frac)
+                                    NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: fw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
+                                }
+                            }
+                            ops.append(text(pct, fPct, c, px, cy1))
+                            if rowExpanded {
+                                var sub: String
+                                if let r = w.resets {
+                                    if w.key == "five_hour" {
+                                        sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
+                                    } else {
+                                        sub = "resets in " + until(r)
+                                    }
+                                } else {
+                                    sub = w.long
+                                }
+                                if w.key != "five_hour" && w.key != "seven_day" {
+                                    sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
+                                }
+                                ops.append(text(sub, fSmall, dim, x, cy2))
+                            }
+                            x = startX + colItemW[i]
+                        } else {
+                            if let cd = countdownText {
+                                ops.append(text(cd, fLabel, dim, x, cy1))
+                            }
+                            let pw = width(pct, fBig)
+                            let px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
+                            ops.append(text(pct, fBig, c, px, cy1))
+                            x = startX + colItemW[i]
+                        }
+                        if i < wins.count - 1 { x += gap }
+                    }
+                    if stale, let note = rowState.errorBadge {
+                        let nx = x + gap
+                        ops.append(text(note, fLabel, amber, nx, cy1))
+                        x = nx + width(note, fLabel)
+                    }
+                }
+                x += padX
+                maxRowWidth = max(maxRowWidth, x)
+                totalH += rh
             }
         }
 
-        x += padX
-        return (NSSize(width: ceil(max(x, h)), height: ceil(h)), ops)
+        let singleH: CGFloat = (island ? 30 : 26) * s
+        let finalSize = NSSize(width: ceil(max(maxRowWidth, singleH)), height: ceil(totalH))
+        let sizedBands = bands.map { RowBand(rect: NSRect(x: 0, y: $0.rect.minY, width: finalSize.width, height: $0.rect.height), tint: $0.tint) }
+        return (finalSize, sizedBands, ops)
     }
 
     private func isReset(_ w: UsageWindow, _ nowUtc: Date) -> Bool {
@@ -1249,29 +1868,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isReset(w, nowUtc) ? 0 : w.percent
     }
 
-    private func limitsReached(_ nowUtc: Date) -> (Bool, Date?) {
-        guard st.hideWhenLimitReached else { return (false, nil) }
-        let wins = visibleWindows()
-        if wins.isEmpty { return (false, nil) }
-        var reached = false
-        var earliestReset: Date? = nil
-        for w in wins {
-            if !isReset(w, nowUtc) && w.percent >= 100.0 {
-                reached = true
-                if let r = w.resets, (earliestReset == nil || r < earliestReset!) {
-                    earliestReset = r
-                }
-            }
-        }
-        return (reached, earliestReset)
-    }
-
     private func scheduleResetUiTimer(at targetUtc: Date, nowUtc: Date) {
         resetUiTimer?.invalidate()
         let delay = max(1.0, targetUtc.timeIntervalSince(nowUtc) + 1.0)
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, !self.state.shuttingDown else { return }
+                guard let self = self, !self.claudeState.shuttingDown else { return }
                 self.resetUiTimer = nil
                 self.render()
                 self.updateStatusItem()
@@ -1282,32 +1884,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func render() {
-        guard panel != nil, !state.shuttingDown else { return }
+        guard panel != nil, !claudeState.shuttingDown else { return }
         if dragging { pendingRender = true; return }
         let nowUtc = Date()
-        let (reached, nextResetUtc) = limitsReached(nowUtc)
-        if reached {
+        let (rows, allHidden, nextResetUtc) = activeVisibleRows(nowUtc)
+        if let target = nextResetUtc {
+            scheduleResetUiTimer(at: target, nowUtc: nowUtc)
+        } else {
+            resetUiTimer?.invalidate()
+            resetUiTimer = nil
+        }
+
+        if allHidden {
             hovered = false
             hoverTicks = 0
             if !pillHidden {
                 pillHidden = true
                 panel.orderOut(nil)
             }
-            if let target = nextResetUtc {
-                scheduleResetUiTimer(at: target, nowUtc: nowUtc)
-            } else {
-                resetUiTimer?.invalidate()
-                resetUiTimer = nil
-            }
             return
         }
 
-        resetUiTimer?.invalidate()
-        resetUiTimer = nil
-        let expanded = hovered && st.expandOnHover && !visibleWindows().isEmpty
-        let (size, ops) = layout(expanded: expanded)
+        let expanded = hovered && st.expandOnHover && anyRowHasWindows(rows)
+        let (size, bands, ops) = layout(rows: rows, expanded: expanded)
+        view.bands = bands
         view.ops = ops
-        view.radius = min(size.height / 2, 15 * scale)
+        view.radius = min(size.height / 2, (bands.count > 1 ? 11 : 15) * scale)
         let origin = placement(size)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.alphaValue = CGFloat(st.opacity) / 100
@@ -1411,44 +2013,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: menu bar
 
-    func updateStatusItem() {
-        guard !state.shuttingDown, let button = statusItem?.button else { return }
-        let nowUtc = Date()
-        let session = state.snapshot?.windows.first { $0.key == "five_hour" }
-        let sessionPct = session.map { effectivePercent($0, nowUtc) }
-        let hasError = state.errorMessage != nil
-        let showStaleDot = session != nil && state.errorBadge != nil
-        let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { r in
-            let center = NSPoint(x: r.midX, y: r.midY)
-            let ring = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
-            ring.lineWidth = 2.5
-            NSColor.tertiaryLabelColor.setStroke()
-            ring.stroke()
-            if let pct = sessionPct {
-                if pct > 0 {
-                    let sweep = CGFloat(max(8, min(100, pct) * 3.6))
-                    let arc = NSBezierPath()
-                    arc.appendArc(withCenter: center, radius: r.width / 2 - 2, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
-                    arc.lineWidth = 2.5
-                    arc.lineCapStyle = .round
-                    colorFor(pct).setStroke()
-                    arc.stroke()
-                }
-                if showStaleDot {
-                    amber.setFill()
-                    NSBezierPath(ovalIn: NSRect(x: 10.5, y: 0.5, width: 5, height: 5)).fill()
-                }
-            } else {
-                (hasError ? amber : accentColor).setFill()
-                NSBezierPath(ovalIn: NSRect(x: 5.5, y: 5.5, width: 5, height: 5)).fill()
-            }
-            return true
-        }
-        button.image = img
-        button.title = sessionPct.map { " " + pctText($0) } ?? ""
-
-        var tip: [String] = []
-        for w in state.snapshot?.windows ?? [] where w.key == "five_hour" || w.key == "seven_day" {
+    private func formatProviderTip(_ header: String, _ stState: UsageState, _ nowUtc: Date) -> [String] {
+        var lines: [String] = [header]
+        for w in stState.snapshot?.windows ?? [] where w.key == "five_hour" || w.key == "seven_day" {
             let pct = effectivePercent(w, nowUtc)
             let resetDesc: String
             if let r = w.resets, !isReset(w, nowUtc) {
@@ -1456,46 +2023,188 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 resetDesc = ""
             }
-            tip.append(w.long + ": " + pctText(pct) + resetDesc)
+            lines.append(w.long + ": " + pctText(pct) + resetDesc)
         }
-        if let err = state.errorMessage {
+        if let err = stState.errorMessage {
             var errLine = err
-            if state.phase == .staleBackoff, let retryIn = formatRetryIn(state.nextFetchUtc, nowUtc: nowUtc) {
+            if stState.phase == .staleBackoff, let retryIn = formatRetryIn(stState.nextFetchUtc, nowUtc: nowUtc) {
                 errLine += " (retry in \(retryIn))"
             }
-            tip.append(errLine)
+            lines.append(errLine)
         }
-        button.toolTip = tip.isEmpty ? "Claude usage" : tip.joined(separator: "\n")
+        return lines
+    }
+
+    func updateStatusItem() {
+        guard !claudeState.shuttingDown, let button = statusItem?.button else { return }
+        let nowUtc = Date()
+        let showC = providerEnabled(.claude)
+        let showA = providerEnabled(.antigravity)
+
+        let cSession = showC ? claudeState.snapshot?.windows.first(where: { $0.key == "five_hour" }) : nil
+        let aSession = showA ? agyState.snapshot?.windows.first(where: { $0.key == "five_hour" }) : nil
+        let cPct = cSession.map { effectivePercent($0, nowUtc) }
+        let aPct = aSession.map { effectivePercent($0, nowUtc) }
+        let showStaleDot = (showC && claudeState.snapshot != nil && claudeState.errorBadge != nil) ||
+                           (showA && agyState.snapshot != nil && agyState.errorBadge != nil)
+
+        let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { r in
+            let center = NSPoint(x: r.midX, y: r.midY)
+            if showC && showA {
+                let outer = NSBezierPath(ovalIn: r.insetBy(dx: 1.75, dy: 1.75))
+                outer.lineWidth = 2.0
+                NSColor.tertiaryLabelColor.setStroke()
+                outer.stroke()
+
+                let inner = NSBezierPath(ovalIn: r.insetBy(dx: 4.75, dy: 4.75))
+                inner.lineWidth = 1.8
+                NSColor.tertiaryLabelColor.setStroke()
+                inner.stroke()
+
+                if let pct = cPct {
+                    if pct > 0 {
+                        let sweep = CGFloat(max(8, min(100, pct) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: 6.25, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 2.0
+                        arc.lineCapStyle = .round
+                        colorFor(pct).setStroke()
+                        arc.stroke()
+                    }
+                } else {
+                    (self.claudeState.errorMessage != nil ? amber : accentColor).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 6.5, y: 12.75, width: 3, height: 3)).fill()
+                }
+
+                if let pct = aPct {
+                    if pct > 0 {
+                        let sweep = CGFloat(max(8, min(100, pct) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: 3.25, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 1.8
+                        arc.lineCapStyle = .round
+                        colorFor(pct).setStroke()
+                        arc.stroke()
+                    }
+                } else {
+                    (self.agyState.errorMessage != nil ? amber : agyAccent).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 6.25, y: 6.25, width: 3.5, height: 3.5)).fill()
+                }
+
+                if showStaleDot {
+                    amber.setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 11, y: 0.5, width: 4.5, height: 4.5)).fill()
+                }
+            } else {
+                let single = showA ? self.agyState : self.claudeState
+                let singlePct = showA ? aPct : cPct
+                let hasError = single.errorMessage != nil
+                let ring = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
+                ring.lineWidth = 2.5
+                NSColor.tertiaryLabelColor.setStroke()
+                ring.stroke()
+                if let pct = singlePct {
+                    if pct > 0 {
+                        let sweep = CGFloat(max(8, min(100, pct) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: r.width / 2 - 2, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 2.5
+                        arc.lineCapStyle = .round
+                        colorFor(pct).setStroke()
+                        arc.stroke()
+                    }
+                    if showStaleDot {
+                        amber.setFill()
+                        NSBezierPath(ovalIn: NSRect(x: 10.5, y: 0.5, width: 5, height: 5)).fill()
+                    }
+                } else {
+                    let dotColor: NSColor = (!showC && !showA) ? dimColor : (hasError ? amber : (showA ? agyAccent : accentColor))
+                    dotColor.setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 5.5, y: 5.5, width: 5, height: 5)).fill()
+                }
+            }
+            return true
+        }
+        button.image = img
+        if showC && showA {
+            let cStr = cPct.map { pctText($0) } ?? "—"
+            let aStr = aPct.map { pctText($0) } ?? "—"
+            button.title = (cPct != nil || aPct != nil) ? " \(cStr) · \(aStr)" : ""
+        } else if showC {
+            button.title = cPct.map { " " + pctText($0) } ?? ""
+        } else if showA {
+            button.title = aPct.map { " " + pctText($0) } ?? ""
+        } else {
+            button.title = ""
+        }
+
+        var sections: [String] = []
+        if showC {
+            let lines = formatProviderTip("Claude", claudeState, nowUtc)
+            sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Claude: loading")
+        }
+        if showA {
+            let lines = formatProviderTip("Antigravity (agy)", agyState, nowUtc)
+            sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Antigravity (agy): loading")
+        }
+        button.toolTip = sections.isEmpty ? "Claude Usage Island (no providers shown)" : sections.joined(separator: "\n\n")
     }
 
     // MARK: menu
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let nowUtc = Date()
-
+    private func formatProviderMenuStatus(_ stState: UsageState, _ nowUtc: Date) -> String {
         var status: String
-        if let snap = state.snapshot {
+        if let snap = stState.snapshot {
             status = "Updated " + formatAgo(snap.fetched, nowUtc: nowUtc)
-            if let err = state.errorMessage {
+            if let err = stState.errorMessage {
                 status += "  -  " + err
-                if state.phase == .staleBackoff, let retryIn = formatRetryIn(state.nextFetchUtc, nowUtc: nowUtc) {
+                if stState.phase == .staleBackoff, let retryIn = formatRetryIn(stState.nextFetchUtc, nowUtc: nowUtc) {
                     status += " (retry in \(retryIn))"
                 }
-            } else if state.isFetching {
+            } else if stState.isFetching {
                 status += "  -  Refreshing..."
             }
         } else {
-            status = state.errorMessage ?? "Loading usage..."
-            if state.phase == .staleBackoff, let retryIn = formatRetryIn(state.nextFetchUtc, nowUtc: nowUtc) {
+            status = stState.errorMessage ?? "Loading \(stState.profile.name)..."
+            if stState.phase == .staleBackoff, let retryIn = formatRetryIn(stState.nextFetchUtc, nowUtc: nowUtc) {
                 status += " (retry in \(retryIn))"
             }
         }
-        menu.addItem(NSMenuItem(title: status, action: nil, keyEquivalent: ""))
-        if state.isRateLimited(nowUtc) {
-            menu.addItem(NSMenuItem(title: "Refresh now", action: nil, keyEquivalent: ""))
+        return "\(stState.profile.name): \(status)"
+    }
+
+    private func toggleProvider(_ id: ProviderId, enable: Bool) {
+        if id == .claude { st.showClaude = enable }
+        else { st.showAntigravity = enable }
+        let now = Date()
+        if id == .claude {
+            applyEffects(.claude, enable ? UsageStateMachine.onAppLaunched(&claudeState, nowUtc: now) : UsageStateMachine.onProviderDisabled(&claudeState))
         } else {
+            applyEffects(.antigravity, enable ? UsageStateMachine.onAppLaunched(&agyState, nowUtc: now) : UsageStateMachine.onProviderDisabled(&agyState))
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let nowUtc = Date()
+        let showC = providerEnabled(.claude)
+        let showA = providerEnabled(.antigravity)
+
+        if showC {
+            menu.addItem(NSMenuItem(title: formatProviderMenuStatus(claudeState, nowUtc), action: nil, keyEquivalent: ""))
+        }
+        if showA {
+            menu.addItem(NSMenuItem(title: formatProviderMenuStatus(agyState, nowUtc), action: nil, keyEquivalent: ""))
+        }
+        if !showC && !showA {
+            menu.addItem(NSMenuItem(title: "No providers shown", action: nil, keyEquivalent: ""))
+        }
+
+        let canRefresh = (showC && !claudeState.isRateLimited(nowUtc)) || (showA && !agyState.isRateLimited(nowUtc))
+        if canRefresh {
             menu.addItem(ActionItem("Refresh now") { [unowned self] in self.refreshNow() })
+        } else {
+            menu.addItem(NSMenuItem(title: "Refresh now", action: nil, keyEquivalent: ""))
         }
         menu.addItem(.separator())
 
@@ -1509,6 +2218,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ]))
 
         menu.addItem(submenu("Show", [
+            ActionItem("Claude", checked: showC) { [unowned self] in self.toggleProvider(.claude, enable: !showC) },
+            ActionItem("Antigravity (agy)", checked: showA) { [unowned self] in self.toggleProvider(.antigravity, enable: !showA) },
+            .separator(),
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
             ActionItem("Model-specific weekly limits (when reported)", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
@@ -1517,9 +2229,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("Hide when limits reached", checked: st.hideWhenLimitReached) { [unowned self] in self.st.hideWhenLimitReached.toggle(); self.changed() },
         ]))
 
-        menu.addItem(submenu("Size", ["Small", "Medium", "Large"].map { v in
-            ActionItem(v, checked: st.size == v) { [unowned self] in self.st.size = v; self.changed() }
-        }))
+        let sizeParent = NSMenuItem(title: "Size (\(st.sizePercent)%)", action: nil, keyEquivalent: "")
+        let sizeSub = NSMenu(title: "Size")
+        let sliderItem = NSMenuItem()
+        sliderItem.view = SliderMenuView(value: st.sizePercent, minVal: 50, maxVal: 200) { [weak self, weak sizeParent] v in
+            guard let self = self else { return }
+            self.st.sizePercent = v
+            sizeParent?.title = "Size (\(v)%)"
+            self.render()
+        }
+        sizeSub.addItem(sliderItem)
+        sizeSub.addItem(.separator())
+        sizeSub.addItem(ActionItem("Reset (100%)", checked: st.sizePercent == 100) { [unowned self] in
+            self.st.sizePercent = 100
+            self.changed()
+        })
+        sizeParent.submenu = sizeSub
+        menu.addItem(sizeParent)
 
         menu.addItem(submenu("Opacity", [100, 90, 75, 60, 40].map { v in
             ActionItem("\(v)%", checked: st.opacity == v) { [unowned self] in self.st.opacity = v; self.changed() }
@@ -1528,7 +2254,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(submenu("Refresh every", [120, 300, 600, 900].map { v in
             ActionItem("\(v / 60) min", checked: st.refreshSeconds == v) { [unowned self] in
                 self.st.refreshSeconds = v
-                self.applyEffects(UsageStateMachine.onRefreshIntervalChanged(&self.state, nowUtc: Date(), newRefreshSeconds: v))
+                let now = Date()
+                if self.providerEnabled(.claude) {
+                    self.applyEffects(.claude, UsageStateMachine.onRefreshIntervalChanged(&self.claudeState, nowUtc: now, newRefreshSeconds: v))
+                }
+                if self.providerEnabled(.antigravity) {
+                    self.applyEffects(.antigravity, UsageStateMachine.onRefreshIntervalChanged(&self.agyState, nowUtc: now, newRefreshSeconds: v))
+                }
             }
         }))
 
@@ -1538,10 +2270,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.panel.ignoresMouseEvents = self.st.clickThrough
         })
         if #available(macOS 13.0, *) {
-            let on = SMAppService.mainApp.status == .enabled
-            menu.addItem(ActionItem("Open at Login", checked: on) {
+            let on = st.openAtLogin ?? (SMAppService.mainApp.status == .enabled)
+            menu.addItem(ActionItem("Open at Login", checked: on) { [unowned self] in
+                let next = !on
                 do {
-                    if on { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
+                    if next { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                    self.st.openAtLogin = next
+                    self.st.autostartConfigured = true
                 } catch {
                     NSSound.beep()
                 }

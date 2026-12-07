@@ -51,6 +51,15 @@ jobs:
           assert gap >= 70, f"retried after {gap:.1f}s, before Retry-After (70s)"
           print(f"OK: retried once, {gap:.1f}s after the 429")
           EOF
+      - name: Dual-row test (Claude + mock agy)
+        run: |
+          CLAUDE_USAGE_ISLAND_API_URL=http://127.0.0.1:8765/api/oauth/usage \
+          CLAUDE_USAGE_ISLAND_AGY_CMD='python3 -c "import json,datetime; n=datetime.datetime.now(datetime.timezone.utc); print(json.dumps({\"status\":\"SUCCESS\",\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.40,\"reset_time\":(n+datetime.timedelta(days=5)).isoformat()},{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.75,\"reset_time\":(n+datetime.timedelta(hours=3)).isoformat()}]}]}}}))"' \
+            mac/dist/ClaudeUsageIsland.app/Contents/MacOS/ClaudeUsageIsland &
+          sleep 6
+          screencapture -x dual-row.png || true
+          pgrep -x ClaudeUsageIsland
+          pkill -x ClaudeUsageIsland || true
       - name: Expired-login test (cached numbers shown dimmed, no badge)
         run: |
           python3 -c "import json,os,time; json.dump({'claudeAiOauth':{'accessToken':'ci-expired','expiresAt':int((time.time()-3600)*1000)}}, open(os.path.expanduser('~/.claude/.credentials.json'),'w'))"
@@ -68,6 +77,7 @@ jobs:
             smoke.png
             ratelimited.png
             recovered.png
+            dual-row.png
             expired-cached.png
           if-no-files-found: ignore
       - name: Attach to release
