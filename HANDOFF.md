@@ -3,7 +3,7 @@
 **Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login, plus a second Google Antigravity (`agy`) row. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
 
 ## Current state
-- **Branch:** `main`, preparing **v1.4.0** (Google Antigravity row + UI/startup updates).
+- **Branch:** `main`, released as **v1.4.0** (`mac/Info.plist` bumped to `1.4.0`, `ClaudeUsageIsland.exe` attached).
 - **Antigravity integration:**
   - Dual independent `UsageState` machines (`ProviderProfile.Claude` + `ProviderProfile.Antigravity`) sharing `UsageStateMachine`.
   - `AgyClient` runs `agy usage --output-format json` (`%LOCALAPPDATA%\agy\bin\agy.exe` / `PATH` on Windows; `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, `PATH` on Mac; 20s timeout + cancellation), converts `remaining_fraction` to `% used`, and orders `5h` before `weekly` (extra groups gated by `ShowModels`).
@@ -11,10 +11,10 @@
   - 2-row pill: Claude top row (orange tint `#D97757` alpha 34 + tight-cropped official Claude starburst icon), Antigravity bottom row (Gemini green tint `#34A853` alpha 30 + tight-cropped official Google Antigravity A-arch icon), borderless outer edges, column-aligned across rows; dual concentric tray/menu bar rings; per-row `HideWhenLimitReached`; continuous `Size` slider (`50%–200%`, `SizePercent`, migrating legacy `Small`/`Medium`/`Large`).
   - Caches: `last-usage.txt` / `last-usage-agy.txt` (Windows) and `LastUsage` / `LastUsageAgy` (Mac).
 - **Windows build:** `dist\ClaudeUsageIsland.exe` is built and verified after the final C# edit.
-- **Mac:** edited (`mac/ClaudeUsageIsland.swift` + `.github/workflows/mac.yml` dual-row CI test), not yet pushed/built in Mac CI.
+- **Mac:** CI only (no Mac here). Verified in CI (`47913858088`): compiles with zero warnings, smoke launch, 429/Retry-After mock test (`71.4s`), dual-row test (`Claude` + mock `agy`), expired-login cached render, and `ClaudeUsageIsland-mac.zip` attached to `v1.4.0`. Never run on a real Mac with a real login.
 
 ## Next steps
-1. Push / run Mac CI (`.github/workflows/mac.yml`) to verify `mac/ClaudeUsageIsland.swift` builds with zero warnings and passes `Dual-row test`.
+1. Untested on real hardware: multi-monitor, click-through, menu click-toggling `Show → Claude / Antigravity`, and Mac drag/hover/menus/Open at Login.
 2. Untested on real hardware: multi-monitor, click-through, menu click-toggling `Show → Claude / Antigravity`, and Mac drag/hover/menus/Open at Login.
 
 ## Open questions for the user
@@ -51,7 +51,7 @@ Local test scripts (not in repo): `%LOCALAPPDATA%\Temp\opencode\island.ps1` (scr
 `src/ClaudeUsageIsland.cs`, `mac/ClaudeUsageIsland.swift`, `mac/build.sh`, `mac/Info.plist`, `mac/test/mock_usage.py`, `.github/workflows/mac.yml`, `build.ps1`, `README.md`.
 
 ## Log
-- **2026-12-07, agy/Hydrogen:** Added Google Antigravity (`agy`) usage row on Windows + macOS (dual `UsageState` + `ProviderProfile`, `AgyClient` running `agy usage --output-format json`, Claude orange / Gemini green row tints + tight-cropped 64×64 official Claude & Antigravity PNG icons embedded in both binaries, borderless edges, column-aligned rows, dual concentric tray/menu bar rings, per-row `HideWhenLimitReached`, `Show → Claude / Antigravity (agy)`, continuous `Size` slider `50%–200%`, Windows tray left-click opens menu, persisted `StartWithWindows`/`OpenAtLogin` startup setting, and dual-row Mac CI test). Verified Windows build, live `agy` fetch + `last-usage-agy.txt` cache, startup `Run` key restoration (`StartWithWindows=True`), unit checks (`UnitCheck.exe`), menu/slider dropdown check (`MenuShowTest.exe`), and rendered pill visual checks (`render_check3.png`–`render_check5.png`). Mac CI not yet run.
+- **2026-12-07, agy/Hydrogen:** Added Google Antigravity (`agy`) usage row on Windows + macOS (dual `UsageState` + `ProviderProfile`, `AgyClient` running `agy usage --output-format json`, Claude orange / Gemini green row tints + tight-cropped 64×64 official Claude & Antigravity PNG icons embedded in both binaries, borderless edges, column-aligned rows, dual concentric tray/menu bar rings, per-row `HideWhenLimitReached`, `Show → Claude / Antigravity (agy)`, continuous `Size` slider `50%–200%`, Windows tray left-click opens menu, persisted `StartWithWindows`/`OpenAtLogin` startup setting, and dual-row Mac CI test). Verified Windows build, live `agy` fetch + `last-usage-agy.txt` cache, startup `Run` key restoration (`StartWithWindows=True`), unit checks (`UnitCheck.exe`), menu/slider dropdown check (`MenuShowTest.exe`), and rendered pill checks (`render_check3.png`–`render_check5.png`); verified Mac CI (`47913858088`: zero warnings, smoke, 429, dual-row, expired-cached) and published **v1.4.0** with `ClaudeUsageIsland.exe` + `ClaudeUsageIsland-mac.zip`.
 - **2026-12-01, agy/Hydrogen:** Added `Show → Hide when limits reached` (`HideWhenLimitReached` setting, off by default) on both Windows (`SetWindowPos` `SWP_HIDEWINDOW`/`SWP_SHOWWINDOW` + `resetUiTimer`) and macOS (`NSPanel.orderOut`/`orderFrontRegardless` + `resetUiTimer`), plus `EffectivePercent` reset handling in the tray/status bar. Merged `quiet-expired` → `main`, bumped `mac/Info.plist` to `1.3.2`, and published release `v1.3.2`.
 - **2026-12-01, OpenCode/Claude:** After a reboot the pill showed only "Login expired - open Claude Code" until OpenCode renewed the token. Added the snapshot cache plus a quiet dimmed render while `AuthExpired`, and 0% for windows already reset. Reviewed and kept the other session's Mac `.attrib` change. Verified on Windows with a fake `CLAUDE_CONFIG_DIR` + mock server (dimmed cache, instant recovery on credentials rewrite, 0% after reset). Verified in Mac CI (expired-cached screenshot). Pushed to branch `quiet-expired`, not merged.
 - **2026-11-29, (another session):** Unified the polling state machine (Windows + Mac), Retry-After/backoff, credential watchers, wake recovery, 5h label as reset time. Released v1.3.1.
