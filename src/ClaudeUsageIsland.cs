@@ -58,7 +58,7 @@ namespace ClaudeUsageIsland
         public int Opacity = 95;
         public int RefreshSeconds = 300;
         public bool ClickThrough = false;
-        public bool ExpandOnHover = true;
+        public bool ExpandOnHover = false;
         public bool CountdownLabels = false;
         public bool HideWhenLimitReached = false;
         public bool StartWithWindows = true;
@@ -2457,6 +2457,7 @@ namespace ClaudeUsageIsland
         void CheckHover()
         {
             if (dragging || pillHidden) return;
+            if (!settings.ExpandOnHover) { hoverTicks = 0; hovered = false; return; }
             bool over = WindowRect().Contains(Cursor.Position);
             if (over) hoverTicks++; else hoverTicks = 0;
             bool want = hoverTicks >= 2;
