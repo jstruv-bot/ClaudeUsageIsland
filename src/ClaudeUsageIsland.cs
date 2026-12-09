@@ -123,11 +123,37 @@ namespace ClaudeUsageIsland
             return s;
         }
 
+        internal static void AtomicWriteText(string path, string content)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, content, new UTF8Encoding(false));
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(tmp, path, null, true);
+                    return;
+                }
+                catch { }
+            }
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch
+            {
+                File.Copy(tmp, path, true);
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+
         public void Save()
         {
             try
             {
-                Directory.CreateDirectory(Dir);
                 StringBuilder sb = new StringBuilder();
                 if (HasPosition)
                 {
@@ -152,7 +178,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("HideWhenLimitReached=" + HideWhenLimitReached);
                 sb.AppendLine("StartWithWindows=" + StartWithWindows);
                 sb.AppendLine("AutostartConfigured=" + AutostartConfigured);
-                File.WriteAllText(FilePath, sb.ToString());
+                AtomicWriteText(FilePath, sb.ToString());
             }
             catch { }
         }
@@ -220,21 +246,25 @@ namespace ClaudeUsageIsland
             return Path.Combine(Settings.Dir, name);
         }
 
+        static string SanitizeField(string s)
+        {
+            return (s ?? "").Replace('|', '/').Replace('\r', ' ').Replace('\n', ' ');
+        }
+
         public static void Save(ProviderId provider, UsageSnapshot snap)
         {
             try
             {
-                Directory.CreateDirectory(Settings.Dir);
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("Fetched=" + snap.FetchedUtc.Ticks.ToString(CultureInfo.InvariantCulture));
                 foreach (UsageWindow w in snap.Windows)
                 {
                     sb.AppendLine(string.Join("|", new string[] {
-                        w.Key, w.Short, w.Long,
+                        SanitizeField(w.Key), SanitizeField(w.Short), SanitizeField(w.Long),
                         w.Percent.ToString("R", CultureInfo.InvariantCulture),
                         w.ResetsUtc.HasValue ? w.ResetsUtc.Value.Ticks.ToString(CultureInfo.InvariantCulture) : "" }));
                 }
-                File.WriteAllText(FilePathFor(provider), sb.ToString());
+                Settings.AtomicWriteText(FilePathFor(provider), sb.ToString());
             }
             catch { }
         }
@@ -1944,6 +1974,15 @@ namespace ClaudeUsageIsland
             public Color Tint;
         }
 
+        class CellLayout
+        {
+            public string Label, Pct, Countdown, Sub;
+            public double Percent, Frac;
+            public float LabelW, PctW, SubW, CdW, NaturalW;
+        }
+
+        List<RectangleF> hitBands = new List<RectangleF>();
+
         static readonly Bitmap ClaudeIconBmp = DecodePng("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");
         static readonly Bitmap AgyIconBmp = DecodePng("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");
 
@@ -2095,7 +2134,11 @@ namespace ClaudeUsageIsland
                         if (wins.Count > maxCols) maxCols = wins.Count;
                     }
 
-                    // Pre-measure per-column widths across rows so bars, labels, and percentages align vertically.
+                    // Single-pass measurement per cell, tracking both column-aligned and natural row widths.
+                    CellLayout[][] rowCells = new CellLayout[rows.Count][];
+                    string[] emptyMsg = new string[rows.Count];
+                    float[] emptyMsgW = new float[rows.Count];
+                    float[] staleBadgeW = new float[rows.Count];
                     float[] colLabelW = new float[maxCols];
                     float[] colPctW = new float[maxCols];
                     float[] colSubW = new float[maxCols];
@@ -2104,8 +2147,22 @@ namespace ClaudeUsageIsland
 
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
+                        UsageState st = rows[ri];
                         List<UsageWindow> wins = rowWins[ri];
+                        rowCells[ri] = new CellLayout[wins.Count];
+                        if (wins.Count == 0)
+                        {
+                            string msg = st.ErrorMessage ?? (st.Snapshot == null ? st.Profile.LoadingMessage : "Nothing selected");
+                            emptyMsg[ri] = msg;
+                            emptyMsgW[ri] = g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
+                            continue;
+                        }
                         bool rowExpanded = expanded && wins.Count > 0;
+                        bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
+                        bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
+                        if (stale)
+                            staleBadgeW[ri] = g.MeasureString(st.ErrorBadge, fLabel, PointF.Empty, sf).Width;
+
                         for (int i = 0; i < wins.Count; i++)
                         {
                             UsageWindow w = wins[i];
@@ -2115,13 +2172,19 @@ namespace ClaudeUsageIsland
                             string countdown = null;
                             if (settings.CountdownLabels && w.Key == "seven_day" && w.ResetsUtc.HasValue && !wasReset)
                                 countdown = Countdown(w.ResetsUtc.Value);
-                            float pw = g.MeasureString(pct, island ? fPct : fBig, PointF.Empty, sf).Width;
-                            if (pw > colPctW[i]) colPctW[i] = pw;
+
+                            CellLayout cell = new CellLayout();
+                            cell.Percent = percent;
+                            cell.Frac = Math.Max(0, Math.Min(1, percent / 100.0));
+                            cell.Pct = pct;
+                            cell.PctW = g.MeasureString(pct, island ? fPct : fBig, PointF.Empty, sf).Width;
+                            if (cell.PctW > colPctW[i]) colPctW[i] = cell.PctW;
+
                             if (island)
                             {
-                                string label = countdown ?? w.Short;
-                                float lw = g.MeasureString(label, fLabel, PointF.Empty, sf).Width;
-                                if (lw > colLabelW[i]) colLabelW[i] = lw;
+                                cell.Label = countdown ?? w.Short;
+                                cell.LabelW = g.MeasureString(cell.Label, fLabel, PointF.Empty, sf).Width;
+                                if (cell.LabelW > colLabelW[i]) colLabelW[i] = cell.LabelW;
                                 if (rowExpanded)
                                 {
                                     string sub;
@@ -2130,16 +2193,24 @@ namespace ClaudeUsageIsland
                                     else sub = "resets in " + Until(w.ResetsUtc);
                                     if (w.Key != "five_hour" && w.Key != "seven_day")
                                         sub = w.Long.Replace("Weekly ", "") + " - " + sub;
-                                    float sw = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
-                                    if (sw > colSubW[i]) colSubW[i] = sw;
+                                    cell.Sub = sub;
+                                    cell.SubW = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
+                                    if (cell.SubW > colSubW[i]) colSubW[i] = cell.SubW;
                                 }
+                                cell.NaturalW = Math.Max(cell.LabelW + 6f * s + bw + 6f * s + cell.PctW, cell.SubW);
                             }
-                            else if (countdown != null)
+                            else
                             {
-                                colHasCd[i] = true;
-                                float cw = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
-                                if (cw > colLabelW[i]) colLabelW[i] = cw;
+                                if (countdown != null)
+                                {
+                                    cell.Countdown = countdown;
+                                    cell.CdW = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
+                                    colHasCd[i] = true;
+                                    if (cell.CdW > colLabelW[i]) colLabelW[i] = cell.CdW;
+                                }
+                                cell.NaturalW = (countdown != null ? cell.CdW + 5f * s : 0f) + cell.PctW;
                             }
+                            rowCells[ri][i] = cell;
                         }
                     }
                     for (int i = 0; i < maxCols; i++)
@@ -2150,103 +2221,53 @@ namespace ClaudeUsageIsland
                             colItemW[i] = (colHasCd[i] ? colLabelW[i] + 5f * s : 0f) + colPctW[i];
                     }
 
-                    float[] rowWidths = new float[rows.Count];
-                    float minRowW = float.MaxValue;
+                    float[] alignedRowW = new float[rows.Count];
+                    float[] naturalRowW = new float[rows.Count];
+                    float minAlignedW = float.MaxValue, maxAlignedW = 0f;
+                    float minNaturalW = float.MaxValue, maxNaturalW = 0f;
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        UsageState st = rows[ri];
                         List<UsageWindow> wins = rowWins[ri];
-                        float rw = padX + iconSize + iconGap;
+                        float baseW = padX + iconSize + iconGap + padX;
+                        float aw = baseW, nw = baseW;
                         if (wins.Count == 0)
                         {
-                            string msg = st.ErrorMessage ?? (st.Snapshot == null ? st.Profile.LoadingMessage : "Nothing selected");
-                            rw += g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
+                            aw += emptyMsgW[ri];
+                            nw += emptyMsgW[ri];
                         }
                         else
                         {
                             for (int i = 0; i < wins.Count; i++)
                             {
-                                rw += colItemW[i];
-                                if (i < wins.Count - 1) rw += gap;
+                                aw += colItemW[i];
+                                nw += rowCells[ri][i].NaturalW;
+                                if (i < wins.Count - 1) { aw += gap; nw += gap; }
                             }
-                            bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
-                            bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
-                            if (stale)
-                                rw += gap + g.MeasureString(st.ErrorBadge, fLabel, PointF.Empty, sf).Width;
+                            if (staleBadgeW[ri] > 0f)
+                            {
+                                aw += gap + staleBadgeW[ri];
+                                nw += gap + staleBadgeW[ri];
+                            }
                         }
-                        rw += padX;
-                        rowWidths[ri] = Math.Max(rw, singleH);
-                        if (rowWidths[ri] < minRowW) minRowW = rowWidths[ri];
-                        if (rowWidths[ri] > maxRowWidth) maxRowWidth = rowWidths[ri];
+                        alignedRowW[ri] = Math.Max(aw, singleH);
+                        naturalRowW[ri] = Math.Max(nw, singleH);
+                        if (alignedRowW[ri] < minAlignedW) minAlignedW = alignedRowW[ri];
+                        if (alignedRowW[ri] > maxAlignedW) maxAlignedW = alignedRowW[ri];
+                        if (naturalRowW[ri] < minNaturalW) minNaturalW = naturalRowW[ri];
+                        if (naturalRowW[ri] > maxNaturalW) maxNaturalW = naturalRowW[ri];
                     }
 
-                    splitRows = rows.Count > 1 && (maxRowWidth - minRowW) > 1.5f;
-                    float rowGap = splitRows ? 3f * s : 0f;
+                    splitRows = rows.Count > 1 && (maxAlignedW - minAlignedW) > 1.5f;
                     int hAlign = splitRows ? HorizontalAnchorAlign() : -1;
                     bool alignColumns = !splitRows || hAlign < 0;
-
-                    if (!alignColumns)
+                    if (!alignColumns && (maxNaturalW - minNaturalW) <= 1.5f)
                     {
-                        maxRowWidth = 0f;
-                        for (int ri = 0; ri < rows.Count; ri++)
-                        {
-                            UsageState st = rows[ri];
-                            List<UsageWindow> wins = rowWins[ri];
-                            bool rowExpanded = expanded && wins.Count > 0;
-                            float rw = padX + iconSize + iconGap;
-                            if (wins.Count == 0)
-                            {
-                                string msg = st.ErrorMessage ?? (st.Snapshot == null ? st.Profile.LoadingMessage : "Nothing selected");
-                                rw += g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
-                            }
-                            else
-                            {
-                                for (int i = 0; i < wins.Count; i++)
-                                {
-                                    UsageWindow w = wins[i];
-                                    bool wasReset = w.ResetsUtc.HasValue && w.ResetsUtc.Value <= nowUtc;
-                                    double percent = wasReset ? 0 : w.Percent;
-                                    string pct = Pct(percent);
-                                    string countdown = null;
-                                    if (settings.CountdownLabels && w.Key == "seven_day" && w.ResetsUtc.HasValue && !wasReset)
-                                        countdown = Countdown(w.ResetsUtc.Value);
-                                    float pw = g.MeasureString(pct, island ? fPct : fBig, PointF.Empty, sf).Width;
-                                    float itemW;
-                                    if (island)
-                                    {
-                                        string label = countdown ?? w.Short;
-                                        float lw = g.MeasureString(label, fLabel, PointF.Empty, sf).Width;
-                                        float sw = 0f;
-                                        if (rowExpanded)
-                                        {
-                                            string sub;
-                                            if (!w.ResetsUtc.HasValue) sub = w.Long;
-                                            else if (w.Key == "five_hour") sub = w.ResetsUtc.Value <= nowUtc ? "resets now" : "resets at " + ResetTime(w.ResetsUtc.Value);
-                                            else sub = "resets in " + Until(w.ResetsUtc);
-                                            if (w.Key != "five_hour" && w.Key != "seven_day")
-                                                sub = w.Long.Replace("Weekly ", "") + " - " + sub;
-                                            sw = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
-                                        }
-                                        itemW = Math.Max(lw + 6f * s + bw + 6f * s + pw, sw);
-                                    }
-                                    else
-                                    {
-                                        float cw = countdown != null ? g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width + 5f * s : 0f;
-                                        itemW = cw + pw;
-                                    }
-                                    rw += itemW;
-                                    if (i < wins.Count - 1) rw += gap;
-                                }
-                                bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
-                                bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
-                                if (stale)
-                                    rw += gap + g.MeasureString(st.ErrorBadge, fLabel, PointF.Empty, sf).Width;
-                            }
-                            rw += padX;
-                            rowWidths[ri] = Math.Max(rw, singleH);
-                            if (rowWidths[ri] > maxRowWidth) maxRowWidth = rowWidths[ri];
-                        }
+                        splitRows = false;
+                        alignColumns = true;
                     }
+                    float[] rowWidths = alignColumns ? alignedRowW : naturalRowW;
+                    maxRowWidth = alignColumns ? maxAlignedW : maxNaturalW;
+                    float rowGap = splitRows ? 3f * s : 0f;
 
                     int totalW = Math.Max(R(maxRowWidth), R(singleH));
 
@@ -2296,9 +2317,9 @@ namespace ClaudeUsageIsland
 
                         if (wins.Count == 0)
                         {
-                            string msg = st.ErrorMessage ?? (st.Snapshot == null ? st.Profile.LoadingMessage : "Nothing selected");
+                            string msg = emptyMsg[ri];
                             Color mc = st.ErrorMessage != null ? Amber : TextColor;
-                            float tw = g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
+                            float tw = emptyMsgW[ri];
                             float tx = x;
                             float ty = cy1 - 10f * s;
                             ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(mc)) gg.DrawString(msg, fLabel, b, new RectangleF(tx, ty, tw + 4, 20f * s), sf); });
@@ -2308,26 +2329,20 @@ namespace ClaudeUsageIsland
                         {
                             for (int i = 0; i < wins.Count; i++)
                             {
-                                UsageWindow w = wins[i];
-                                // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
-                                bool wasReset = w.ResetsUtc.HasValue && w.ResetsUtc.Value <= nowUtc;
-                                double percent = wasReset ? 0 : w.Percent;
-                                Color c = Color.FromArgb(alpha, ColorFor(percent));
-                                string pct = Pct(percent);
+                                CellLayout cell = rowCells[ri][i];
+                                Color c = Color.FromArgb(alpha, ColorFor(cell.Percent));
                                 float startX = x;
-                                string countdown = null;
-                                if (settings.CountdownLabels && w.Key == "seven_day" && w.ResetsUtc.HasValue && !wasReset)
-                                    countdown = Countdown(w.ResetsUtc.Value);
                                 if (island)
                                 {
-                                    string label = countdown ?? w.Short;
-                                    float lw = g.MeasureString(label, fLabel, PointF.Empty, sf).Width;
-                                    float pw = g.MeasureString(pct, fPct, PointF.Empty, sf).Width;
+                                    string label = cell.Label;
+                                    float lw = cell.LabelW;
+                                    float pw = cell.PctW;
                                     float useLabelW = alignColumns ? colLabelW[i] : lw;
                                     float usePctW = alignColumns ? colPctW[i] : pw;
                                     float lx = x, bx = x + useLabelW + 6f * s;
                                     float px = bx + bw + 6f * s + (usePctW - pw);
-                                    double frac = Math.Max(0, Math.Min(1, percent / 100.0));
+                                    double frac = cell.Frac;
+                                    string pct = cell.Pct;
                                     ops.Add(delegate(Graphics gg)
                                     {
                                         using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(label, fLabel, b, new RectangleF(lx, cy1 - 10f * s, lw + 4, 20f * s), sf);
@@ -2341,35 +2356,28 @@ namespace ClaudeUsageIsland
                                         }
                                         using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fPct, b, new RectangleF(px, cy1 - 10f * s, pw + 4, 20f * s), sf);
                                     });
-                                    float subW = 0f;
                                     if (rowExpanded)
                                     {
-                                        string sub;
-                                        if (!w.ResetsUtc.HasValue) sub = w.Long;
-                                        else if (w.Key == "five_hour") sub = w.ResetsUtc.Value <= nowUtc ? "resets now" : "resets at " + ResetTime(w.ResetsUtc.Value);
-                                        else sub = "resets in " + Until(w.ResetsUtc);
-                                        if (w.Key != "five_hour" && w.Key != "seven_day")
-                                            sub = w.Long.Replace("Weekly ", "") + " - " + sub;
-                                        subW = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
+                                        string sub = cell.Sub;
+                                        float swCopy = cell.SubW;
                                         float sx = x;
-                                        float swCopy = subW;
                                         ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(sub, fSmall, b, new RectangleF(sx, cy2 - 8f * s, swCopy + 4, 16f * s), sf); });
                                     }
-                                    x = startX + (alignColumns ? colItemW[i] : Math.Max(useLabelW + 6f * s + bw + 6f * s + usePctW, subW));
+                                    x = startX + (alignColumns ? colItemW[i] : cell.NaturalW);
                                 }
                                 else
                                 {
                                     float yTop = rowTop;
                                     float hh = rh;
-                                    float cdW = 0f;
-                                    if (countdown != null)
+                                    if (cell.Countdown != null)
                                     {
-                                        cdW = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
+                                        string cd = cell.Countdown;
+                                        float cwCopy = cell.CdW;
                                         float cx = x;
-                                        float cwCopy = cdW;
-                                        ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(countdown, fLabel, b, new RectangleF(cx, yTop, cwCopy + 4, hh), sf); });
+                                        ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(cd, fLabel, b, new RectangleF(cx, yTop, cwCopy + 4, hh), sf); });
                                     }
-                                    float pw = g.MeasureString(pct, fBig, PointF.Empty, sf).Width;
+                                    float pw = cell.PctW;
+                                    string pct = cell.Pct;
                                     float px;
                                     if (alignColumns)
                                     {
@@ -2378,9 +2386,9 @@ namespace ClaudeUsageIsland
                                     }
                                     else
                                     {
-                                        float prefixW = countdown != null ? cdW + 5f * s : 0f;
+                                        float prefixW = cell.Countdown != null ? cell.CdW + 5f * s : 0f;
                                         px = x + prefixW;
-                                        x = startX + prefixW + pw;
+                                        x = startX + cell.NaturalW;
                                     }
                                     ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fBig, b, new RectangleF(px, yTop, pw + 4, hh), sf); });
                                 }
@@ -2389,7 +2397,7 @@ namespace ClaudeUsageIsland
                             if (stale)
                             {
                                 string note = st.ErrorBadge;
-                                float nw = g.MeasureString(note, fLabel, PointF.Empty, sf).Width;
+                                float nw = staleBadgeW[ri];
                                 float nx = x + gap;
                                 float yy = cy1;
                                 ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(Amber)) gg.DrawString(note, fLabel, b, new RectangleF(nx, yy - 10f * s, nw + 4, 20f * s), sf); });
@@ -2446,6 +2454,19 @@ namespace ClaudeUsageIsland
 
                             foreach (Action<Graphics> op in ops) op(g);
                         }
+                    }
+                    hitBands.Clear();
+                    if (splitRows)
+                    {
+                        for (int bi = 0; bi < bands.Count; bi++)
+                        {
+                            RowBand band = bands[bi];
+                            hitBands.Add(new RectangleF(band.Left, band.Top - 2f * s, band.Width, band.Height + 4f * s));
+                        }
+                    }
+                    else
+                    {
+                        hitBands.Add(new RectangleF(0, 0, W, H));
                     }
                 }
                 return new Size(W, H);
@@ -2652,11 +2673,24 @@ namespace ClaudeUsageIsland
             base.WndProc(ref m);
         }
 
+        bool CursorOverPill()
+        {
+            Rectangle wr = WindowRect();
+            Point cur = Cursor.Position;
+            if (!wr.Contains(cur)) return false;
+            if (hitBands == null || hitBands.Count == 0) return true;
+            float lx = cur.X - wr.Left;
+            float ly = cur.Y - wr.Top;
+            for (int i = 0; i < hitBands.Count; i++)
+                if (hitBands[i].Contains(lx, ly)) return true;
+            return false;
+        }
+
         void CheckHover()
         {
             if (dragging || pillHidden) return;
             if (!settings.ExpandOnHover) { hoverTicks = 0; hovered = false; return; }
-            bool over = WindowRect().Contains(Cursor.Position);
+            bool over = CursorOverPill();
             if (over) hoverTicks++; else hoverTicks = 0;
             bool want = hoverTicks >= 2;
             if (want != hovered) { hovered = want; Render(); }
@@ -2681,6 +2715,11 @@ namespace ClaudeUsageIsland
             foreach (UsageWindow w in st.Snapshot.Windows)
                 if (w.Key == key) return w;
             return null;
+        }
+
+        static UsageWindow PrimarySessionWindow(UsageState st)
+        {
+            return FindWindow(st, "five_hour") ?? FindWindow(st, "seven_day");
         }
 
         static string FormatTrayLine(string prefix, UsageState st, DateTime nowUtc)
@@ -2765,34 +2804,39 @@ namespace ClaudeUsageIsland
 
                     if (showC && showA)
                     {
-                        UsageWindow c5 = FindWindow(claudeState, "five_hour");
-                        UsageWindow a5 = FindWindow(agyState, "five_hour");
+                        bool agyTop = settings.TopProvider == "Antigravity";
+                        UsageState outerSt = agyTop ? agyState : claudeState;
+                        UsageState innerSt = agyTop ? claudeState : agyState;
+                        Color outerAccent = agyTop ? AgyAccent : Accent;
+                        Color innerAccent = agyTop ? Accent : AgyAccent;
+                        UsageWindow outerWin = PrimarySessionWindow(outerSt);
+                        UsageWindow innerWin = PrimarySessionWindow(innerSt);
                         using (Pen track = new Pen(TrackColor, 3.5f))
                         {
                             g.DrawEllipse(track, 3, 3, 26, 26);
                             g.DrawEllipse(track, 9, 9, 14, 14);
                         }
-                        if (c5 != null)
+                        if (outerWin != null)
                         {
-                            double p = EffectivePercent(c5, nowUtc);
+                            double p = EffectivePercent(outerWin, nowUtc);
                             float sweep = (float)(Math.Max(0, Math.Min(100, p)) * 3.6);
                             if (sweep > 0)
                                 using (Pen arc = new Pen(ColorFor(p), 3.5f)) g.DrawArc(arc, 3, 3, 26, 26, -90, Math.Max(sweep, 8));
                         }
                         else
                         {
-                            using (SolidBrush b = new SolidBrush(claudeState.ErrorMessage != null ? Amber : Accent)) g.FillEllipse(b, 14, 2, 4, 4);
+                            using (SolidBrush b = new SolidBrush(outerSt.ErrorMessage != null ? Amber : outerAccent)) g.FillEllipse(b, 14, 2, 4, 4);
                         }
-                        if (a5 != null)
+                        if (innerWin != null)
                         {
-                            double p = EffectivePercent(a5, nowUtc);
+                            double p = EffectivePercent(innerWin, nowUtc);
                             float sweep = (float)(Math.Max(0, Math.Min(100, p)) * 3.6);
                             if (sweep > 0)
                                 using (Pen arc = new Pen(ColorFor(p), 3.5f)) g.DrawArc(arc, 9, 9, 14, 14, -90, Math.Max(sweep, 8));
                         }
                         else
                         {
-                            using (SolidBrush b = new SolidBrush(agyState.ErrorMessage != null ? Amber : AgyAccent)) g.FillEllipse(b, 13, 13, 6, 6);
+                            using (SolidBrush b = new SolidBrush(innerSt.ErrorMessage != null ? Amber : innerAccent)) g.FillEllipse(b, 13, 13, 6, 6);
                         }
                         if ((claudeState.Snapshot != null && claudeState.ErrorBadge != null) ||
                             (agyState.Snapshot != null && agyState.ErrorBadge != null))
@@ -2803,7 +2847,7 @@ namespace ClaudeUsageIsland
                     else
                     {
                         UsageState single = showA ? agyState : claudeState;
-                        UsageWindow session = (showC || showA) ? FindWindow(single, "five_hour") : null;
+                        UsageWindow session = (showC || showA) ? PrimarySessionWindow(single) : null;
                         using (Pen track = new Pen(TrackColor, 5f)) g.DrawEllipse(track, 5, 5, 22, 22);
                         if (session != null)
                         {

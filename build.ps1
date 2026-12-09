@@ -31,6 +31,7 @@ $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
 $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0)
 $bw.Write([uint16]1); $bw.Write([uint16]32); $bw.Write([uint32]$png.Length); $bw.Write([uint32]22)
 $bw.Write($png); $bw.Close()
+$arc.Dispose(); $track.Dispose(); $path.Dispose(); $bmp.Dispose(); $ms.Dispose()
 
 # --- compile
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

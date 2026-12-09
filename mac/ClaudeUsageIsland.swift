@@ -1342,6 +1342,14 @@ final class IslandView: NSView {
         for op in ops { op() }
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        if splitRows {
+            return bands.contains(where: { $0.rect.contains(local) }) ? super.hitTest(point) : nil
+        }
+        return bounds.contains(local) ? super.hitTest(point) : nil
+    }
+
     override func mouseDown(with event: NSEvent) { controller?.mouseDown(event) }
     override func mouseDragged(with event: NSEvent) { controller?.mouseDragged(event) }
     override func mouseUp(with event: NSEvent) { controller?.mouseUp(event) }
@@ -1696,6 +1704,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rows.contains { !visibleWindows($0).isEmpty }
     }
 
+    private struct CellLayout {
+        var label: String = ""
+        var pct: String = ""
+        var countdown: String? = nil
+        var sub: String = ""
+        var percent: Double = 0
+        var frac: CGFloat = 0
+        var labelW: CGFloat = 0
+        var pctW: CGFloat = 0
+        var subW: CGFloat = 0
+        var cdW: CGFloat = 0
+        var naturalW: CGFloat = 0
+    }
+
     func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
         let s = scale
         let island = expanded || st.style == "Island"
@@ -1736,14 +1758,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let rowWins = rows.map { visibleWindows($0) }
             let maxCols = rowWins.map { $0.count }.max() ?? 0
 
-            // Pre-measure per-column widths across rows so bars, labels, and percentages align vertically.
+            // Single-pass measurement per cell, tracking both column-aligned and natural row widths.
+            var rowCells = [[CellLayout]](repeating: [], count: rows.count)
+            var emptyMsg = [String](repeating: "", count: rows.count)
+            var emptyMsgW = [CGFloat](repeating: 0, count: rows.count)
+            var staleBadgeW = [CGFloat](repeating: 0, count: rows.count)
             var colLabelW = [CGFloat](repeating: 0, count: maxCols)
             var colPctW = [CGFloat](repeating: 0, count: maxCols)
             var colSubW = [CGFloat](repeating: 0, count: maxCols)
             var colHasCd = [Bool](repeating: false, count: maxCols)
 
-            for wins in rowWins {
+            for (ri, rowState) in rows.enumerated() {
+                let wins = rowWins[ri]
+                if wins.isEmpty {
+                    let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
+                    emptyMsg[ri] = msg
+                    emptyMsgW[ri] = width(msg, fLabel)
+                    continue
+                }
                 let rowExpanded = expanded && !wins.isEmpty
+                let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
+                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                if stale, let note = rowState.errorBadge {
+                    staleBadgeW[ri] = width(note, fLabel)
+                }
+                var cells: [CellLayout] = []
+                cells.reserveCapacity(wins.count)
                 for (i, w) in wins.enumerated() {
                     let wasReset = w.resets.map { $0 <= nowUtc } ?? false
                     let percent = wasReset ? 0 : w.percent
@@ -1752,10 +1792,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
                         countdownText = countdown(r)
                     }
-                    colPctW[i] = max(colPctW[i], width(pct, island ? fPct : fBig))
+                    var cell = CellLayout()
+                    cell.percent = percent
+                    cell.frac = CGFloat(max(0, min(1, percent / 100)))
+                    cell.pct = pct
+                    cell.pctW = width(pct, island ? fPct : fBig)
+                    colPctW[i] = max(colPctW[i], cell.pctW)
                     if island {
-                        let label = countdownText ?? w.short
-                        colLabelW[i] = max(colLabelW[i], width(label, fLabel))
+                        cell.label = countdownText ?? w.short
+                        cell.labelW = width(cell.label, fLabel)
+                        colLabelW[i] = max(colLabelW[i], cell.labelW)
                         if rowExpanded {
                             var sub: String
                             if let r = w.resets {
@@ -1770,13 +1816,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             if w.key != "five_hour" && w.key != "seven_day" {
                                 sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
                             }
-                            colSubW[i] = max(colSubW[i], width(sub, fSmall))
+                            cell.sub = sub
+                            cell.subW = width(sub, fSmall)
+                            colSubW[i] = max(colSubW[i], cell.subW)
                         }
-                    } else if let cd = countdownText {
-                        colHasCd[i] = true
-                        colLabelW[i] = max(colLabelW[i], width(cd, fLabel))
+                        cell.naturalW = max(cell.labelW + 6 * s + bw + 6 * s + cell.pctW, cell.subW)
+                    } else {
+                        if let cd = countdownText {
+                            cell.countdown = cd
+                            cell.cdW = width(cd, fLabel)
+                            colHasCd[i] = true
+                            colLabelW[i] = max(colLabelW[i], cell.cdW)
+                        }
+                        cell.naturalW = (countdownText != nil ? cell.cdW + 5 * s : 0) + cell.pctW
                     }
+                    cells.append(cell)
                 }
+                rowCells[ri] = cells
             }
             var colItemW = [CGFloat](repeating: 0, count: maxCols)
             for i in 0..<maxCols {
@@ -1787,96 +1843,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            var rowWidths = [CGFloat](repeating: 0, count: rows.count)
-            var minRowW = CGFloat.greatestFiniteMagnitude
-            for (ri, rowState) in rows.enumerated() {
+            var alignedRowW = [CGFloat](repeating: 0, count: rows.count)
+            var naturalRowW = [CGFloat](repeating: 0, count: rows.count)
+            var minAlignedW = CGFloat.greatestFiniteMagnitude, maxAlignedW: CGFloat = 0
+            var minNaturalW = CGFloat.greatestFiniteMagnitude, maxNaturalW: CGFloat = 0
+            for ri in rows.indices {
                 let wins = rowWins[ri]
-                var rw = padX + iconSize + iconGap
+                let baseW = padX + iconSize + iconGap + padX
+                var aw = baseW, nw = baseW
                 if wins.isEmpty {
-                    let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
-                    rw += width(msg, fLabel)
+                    aw += emptyMsgW[ri]
+                    nw += emptyMsgW[ri]
                 } else {
-                    for i in 0..<wins.count {
-                        rw += colItemW[i]
-                        if i < wins.count - 1 { rw += gap }
+                    for i in wins.indices {
+                        aw += colItemW[i]
+                        nw += rowCells[ri][i].naturalW
+                        if i < wins.count - 1 { aw += gap; nw += gap }
                     }
-                    let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
-                    let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
-                    if stale, let note = rowState.errorBadge {
-                        rw += gap + width(note, fLabel)
+                    if staleBadgeW[ri] > 0 {
+                        aw += gap + staleBadgeW[ri]
+                        nw += gap + staleBadgeW[ri]
                     }
                 }
-                rw += padX
-                rowWidths[ri] = max(rw, singleH)
-                minRowW = min(minRowW, rowWidths[ri])
-                maxRowWidth = max(maxRowWidth, rowWidths[ri])
+                alignedRowW[ri] = max(aw, singleH)
+                naturalRowW[ri] = max(nw, singleH)
+                minAlignedW = min(minAlignedW, alignedRowW[ri])
+                maxAlignedW = max(maxAlignedW, alignedRowW[ri])
+                minNaturalW = min(minNaturalW, naturalRowW[ri])
+                maxNaturalW = max(maxNaturalW, naturalRowW[ri])
             }
 
-            splitRows = rows.count > 1 && (maxRowWidth - minRowW) > 1.5
-            let rowGap: CGFloat = splitRows ? 3 * s : 0
+            splitRows = rows.count > 1 && (maxAlignedW - minAlignedW) > 1.5
             let hAlign = splitRows ? horizontalAnchorAlign() : -1
-            let alignColumns = !splitRows || hAlign < 0
-
-            if !alignColumns {
-                maxRowWidth = 0
-                for (ri, rowState) in rows.enumerated() {
-                    let wins = rowWins[ri]
-                    let rowExpanded = expanded && !wins.isEmpty
-                    var rw = padX + iconSize + iconGap
-                    if wins.isEmpty {
-                        let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
-                        rw += width(msg, fLabel)
-                    } else {
-                        for (i, w) in wins.enumerated() {
-                            let wasReset = w.resets.map { $0 <= nowUtc } ?? false
-                            let percent = wasReset ? 0 : w.percent
-                            let pct = pctText(percent)
-                            var countdownText: String? = nil
-                            if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
-                                countdownText = countdown(r)
-                            }
-                            let pw = width(pct, island ? fPct : fBig)
-                            let itemW: CGFloat
-                            if island {
-                                let label = countdownText ?? w.short
-                                let lw = width(label, fLabel)
-                                var sw: CGFloat = 0
-                                if rowExpanded {
-                                    var sub: String
-                                    if let r = w.resets {
-                                        if w.key == "five_hour" {
-                                            sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
-                                        } else {
-                                            sub = "resets in " + until(r)
-                                        }
-                                    } else {
-                                        sub = w.long
-                                    }
-                                    if w.key != "five_hour" && w.key != "seven_day" {
-                                        sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
-                                    }
-                                    sw = width(sub, fSmall)
-                                }
-                                itemW = max(lw + 6 * s + bw + 6 * s + pw, sw)
-                            } else {
-                                let cw: CGFloat = countdownText.map { width($0, fLabel) + 5 * s } ?? 0
-                                itemW = cw + pw
-                            }
-                            rw += itemW
-                            if i < wins.count - 1 { rw += gap }
-                        }
-                        let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
-                        let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
-                        if stale, let note = rowState.errorBadge {
-                            rw += gap + width(note, fLabel)
-                        }
-                    }
-                    rw += padX
-                    rowWidths[ri] = max(rw, singleH)
-                    maxRowWidth = max(maxRowWidth, rowWidths[ri])
-                }
+            var alignColumns = !splitRows || hAlign < 0
+            if !alignColumns && (maxNaturalW - minNaturalW) <= 1.5 {
+                splitRows = false
+                alignColumns = true
             }
-
+            let rowWidths = alignColumns ? alignedRowW : naturalRowW
+            maxRowWidth = alignColumns ? maxAlignedW : maxNaturalW
+            let rowGap: CGFloat = splitRows ? 3 * s : 0
             let totalW = ceil(max(maxRowWidth, singleH))
 
             for (ri, rowState) in rows.enumerated() {
@@ -1917,30 +1923,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 x += iconSize + iconGap
 
                 if wins.isEmpty {
-                    let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
+                    let msg = emptyMsg[ri]
                     ops.append(text(msg, fLabel, rowState.errorMessage != nil ? amber : textColor, x, cy1))
-                    x += width(msg, fLabel)
+                    x += emptyMsgW[ri]
                 } else {
-                    for (i, w) in wins.enumerated() {
-                        // A window whose reset time has passed (e.g. overnight, shown from the cache) starts again at 0%.
-                        let wasReset = w.resets.map { $0 <= nowUtc } ?? false
-                        let percent = wasReset ? 0 : w.percent
-                        let c = colorFor(percent).withAlphaComponent(alpha)
-                        let pct = pctText(percent)
+                    for i in wins.indices {
+                        let cell = rowCells[ri][i]
+                        let c = colorFor(cell.percent).withAlphaComponent(alpha)
                         let startX = x
-                        var countdownText: String? = nil
-                        if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
-                            countdownText = countdown(r)
-                        }
                         if island {
-                            let label = countdownText ?? w.short
-                            let lw = width(label, fLabel)
-                            let pw = width(pct, fPct)
-                            let useLabelW = alignColumns ? colLabelW[i] : lw
+                            let label = cell.label
+                            let pw = cell.pctW
+                            let useLabelW = alignColumns ? colLabelW[i] : cell.labelW
                             let usePctW = alignColumns ? colPctW[i] : pw
                             let bx = x + useLabelW + 6 * s
                             let px = bx + bw + 6 * s + (usePctW - pw)
-                            let frac = CGFloat(max(0, min(1, percent / 100)))
+                            let frac = cell.frac
                             ops.append(text(label, fLabel, dim, x, cy1))
                             ops.append {
                                 track.setFill()
@@ -1951,50 +1949,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: fw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
                                 }
                             }
-                            ops.append(text(pct, fPct, c, px, cy1))
-                            var subW: CGFloat = 0
+                            ops.append(text(cell.pct, fPct, c, px, cy1))
                             if rowExpanded {
-                                var sub: String
-                                if let r = w.resets {
-                                    if w.key == "five_hour" {
-                                        sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
-                                    } else {
-                                        sub = "resets in " + until(r)
-                                    }
-                                } else {
-                                    sub = w.long
-                                }
-                                if w.key != "five_hour" && w.key != "seven_day" {
-                                    sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
-                                }
-                                subW = width(sub, fSmall)
-                                ops.append(text(sub, fSmall, dim, x, cy2))
+                                ops.append(text(cell.sub, fSmall, dim, x, cy2))
                             }
-                            x = startX + (alignColumns ? colItemW[i] : max(useLabelW + 6 * s + bw + 6 * s + usePctW, subW))
+                            x = startX + (alignColumns ? colItemW[i] : cell.naturalW)
                         } else {
-                            var cdW: CGFloat = 0
-                            if let cd = countdownText {
-                                cdW = width(cd, fLabel)
+                            if let cd = cell.countdown {
                                 ops.append(text(cd, fLabel, dim, x, cy1))
                             }
-                            let pw = width(pct, fBig)
+                            let pw = cell.pctW
                             let px: CGFloat
                             if alignColumns {
                                 px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
                                 x = startX + colItemW[i]
                             } else {
-                                let prefixW: CGFloat = countdownText != nil ? cdW + 5 * s : 0
+                                let prefixW: CGFloat = cell.countdown != nil ? cell.cdW + 5 * s : 0
                                 px = x + prefixW
-                                x = startX + prefixW + pw
+                                x = startX + cell.naturalW
                             }
-                            ops.append(text(pct, fBig, c, px, cy1))
+                            ops.append(text(cell.pct, fBig, c, px, cy1))
                         }
                         if i < wins.count - 1 { x += gap }
                     }
                     if stale, let note = rowState.errorBadge {
                         let nx = x + gap
                         ops.append(text(note, fLabel, amber, nx, cy1))
-                        x = nx + width(note, fLabel)
+                        x = nx + staleBadgeW[ri]
                     }
                 }
                 totalH += rh
@@ -2158,10 +2139,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSMenu.popUpContextMenu(menu, with: e, for: view)
     }
 
+    private func cursorOverPill() -> Bool {
+        let mouse = NSEvent.mouseLocation
+        guard NSMouseInRect(mouse, panel.frame, false) else { return false }
+        guard view.splitRows, !view.bands.isEmpty else { return true }
+        let winPt = panel.convertPoint(fromScreen: mouse)
+        let local = view.convert(winPt, from: nil)
+        let padY = 2 * scale
+        return view.bands.contains { $0.rect.insetBy(dx: 0, dy: -padY).contains(local) }
+    }
+
     @objc func checkHover() {
         guard panel != nil, !dragging, !pillHidden else { return }
         guard st.expandOnHover else { hoverTicks = 0; hovered = false; return }
-        let over = NSMouseInRect(NSEvent.mouseLocation, panel.frame, false)
+        let over = cursorOverPill()
         hoverTicks = over ? hoverTicks + 1 : 0
         let want = hoverTicks >= 2
         if want != hovered { hovered = want; render() }
@@ -2191,14 +2182,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return lines
     }
 
+    private func primaryWindow(_ stState: UsageState) -> UsageWindow? {
+        stState.snapshot?.windows.first(where: { $0.key == "five_hour" })
+            ?? stState.snapshot?.windows.first(where: { $0.key == "seven_day" })
+    }
+
     func updateStatusItem() {
         guard !claudeState.shuttingDown, let button = statusItem?.button else { return }
         let nowUtc = Date()
         let showC = providerEnabled(.claude)
         let showA = providerEnabled(.antigravity)
 
-        let cSession = showC ? claudeState.snapshot?.windows.first(where: { $0.key == "five_hour" }) : nil
-        let aSession = showA ? agyState.snapshot?.windows.first(where: { $0.key == "five_hour" }) : nil
+        let cSession = showC ? primaryWindow(claudeState) : nil
+        let aSession = showA ? primaryWindow(agyState) : nil
         let cPct = cSession.map { effectivePercent($0, nowUtc) }
         let aPct = aSession.map { effectivePercent($0, nowUtc) }
         let showStaleDot = (showC && claudeState.snapshot != nil && claudeState.errorBadge != nil) ||
@@ -2207,6 +2203,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { r in
             let center = NSPoint(x: r.midX, y: r.midY)
             if showC && showA {
+                let agyTop = st.topProvider == "Antigravity"
+                let outerPct = agyTop ? aPct : cPct
+                let innerPct = agyTop ? cPct : aPct
+                let outerErr = agyTop ? (self.agyState.errorMessage != nil) : (self.claudeState.errorMessage != nil)
+                let innerErr = agyTop ? (self.claudeState.errorMessage != nil) : (self.agyState.errorMessage != nil)
+                let outerAccent = agyTop ? agyAccent : accentColor
+                let innerAccent = agyTop ? accentColor : agyAccent
+
                 let outer = NSBezierPath(ovalIn: r.insetBy(dx: 1.75, dy: 1.75))
                 outer.lineWidth = 2.0
                 NSColor.tertiaryLabelColor.setStroke()
@@ -2217,7 +2221,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSColor.tertiaryLabelColor.setStroke()
                 inner.stroke()
 
-                if let pct = cPct {
+                if let pct = outerPct {
                     if pct > 0 {
                         let sweep = CGFloat(max(8, min(100, pct) * 3.6))
                         let arc = NSBezierPath()
@@ -2228,11 +2232,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         arc.stroke()
                     }
                 } else {
-                    (self.claudeState.errorMessage != nil ? amber : accentColor).setFill()
+                    (outerErr ? amber : outerAccent).setFill()
                     NSBezierPath(ovalIn: NSRect(x: 6.5, y: 12.75, width: 3, height: 3)).fill()
                 }
 
-                if let pct = aPct {
+                if let pct = innerPct {
                     if pct > 0 {
                         let sweep = CGFloat(max(8, min(100, pct) * 3.6))
                         let arc = NSBezierPath()
@@ -2243,7 +2247,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         arc.stroke()
                     }
                 } else {
-                    (self.agyState.errorMessage != nil ? amber : agyAccent).setFill()
+                    (innerErr ? amber : innerAccent).setFill()
                     NSBezierPath(ovalIn: NSRect(x: 6.25, y: 6.25, width: 3.5, height: 3.5)).fill()
                 }
 
