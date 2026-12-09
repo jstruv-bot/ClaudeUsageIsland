@@ -5,7 +5,7 @@ A tiny always-on-top overlay for **Windows and macOS** that shows your Claude an
 ![Claude Usage Island](docs/screenshot.png)
 
 - **Claude row** (orange tint): 5-hour session (`5h`) and 7-day weekly (`7d`, plus per-model weekly limits when reported)
-- **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): 5-hour (`5h`) and weekly (`7d`) usage converted to `% used`
+- **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): Gemini 5-hour (`5h`) and weekly (`7d`) usage converted to `% used` (optional extra model groups toggleable in **Show → Antigravity extra model limits**)
 - Bars and numbers turn green → amber (50%+) → red (80%+)
 
 ## Download
@@ -49,7 +49,7 @@ You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 Menu options:
 - **Lock position**: stops the pill from being dragged
 - **Style**: Island (labels + bars) or Number only, and Expand on hover
-- **Show**: toggle **Claude** and **Antigravity (agy)** rows independently, choose which limit windows appear, **Countdown labels** (replace `7d` with time left until reset, e.g. `2d`, while keeping `5h` compact), and **Hide when limits reached** (hide any row whose shown limit reaches 100%, or hide the entire pill if all shown rows are at 100%, then bring them back once reset; the tray/menu bar icon stays visible)
+- **Show**: toggle **Claude** and **Antigravity (agy)** rows independently, choose which limit windows appear (including **Antigravity extra model limits**, off by default), **Countdown labels** (replace `7d` with time left until reset, e.g. `2d`, while keeping `5h` compact), and **Hide when limits reached** (hide any row whose shown limit reaches 100%, or hide the entire pill if all shown rows are at 100%, then bring them back once reset; the tray/menu bar icon stays visible)
 - **Size**: continuous scale slider from `50%` to `200%` (default `100%`, with a Reset button)
 - **Opacity**
 - **Refresh every**: 2 / 5 / 10 / 15 minutes (default 5)

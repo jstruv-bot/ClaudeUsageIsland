@@ -295,8 +295,13 @@ enum UsageStateMachine {
     static func onAppLaunched(_ s: inout UsageState, nowUtc: Date) -> StateEffects {
         var fx = StateEffects()
         s.shuttingDown = false
-        s.phase = .loading
         if s.profile.usesCredWatcher { fx.startCredWatch = true }
+        if s.isRateLimited(nowUtc) {
+            fx.schedulePollAtUtc = s.nextFetchUtc ?? s.retryAfterUtc
+            fx.renderUi = true
+            return fx
+        }
+        s.phase = .loading
         beginFetch(&s, &fx, nowUtc: nowUtc, localOnlyFp: nil, skipExpiryCheck: false, countAsRequest: true)
         fx.renderUi = true
         return fx
@@ -1800,8 +1805,70 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             splitRows = rows.count > 1 && (maxRowWidth - minRowW) > 1.5
             let rowGap: CGFloat = splitRows ? 3 * s : 0
-            let totalW = ceil(max(maxRowWidth, singleH))
             let hAlign = splitRows ? horizontalAnchorAlign() : -1
+            let alignColumns = !splitRows || hAlign < 0
+
+            if !alignColumns {
+                maxRowWidth = 0
+                for (ri, rowState) in rows.enumerated() {
+                    let wins = rowWins[ri]
+                    let rowExpanded = expanded && !wins.isEmpty
+                    var rw = padX + iconSize + iconGap
+                    if wins.isEmpty {
+                        let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
+                        rw += width(msg, fLabel)
+                    } else {
+                        for (i, w) in wins.enumerated() {
+                            let wasReset = w.resets.map { $0 <= nowUtc } ?? false
+                            let percent = wasReset ? 0 : w.percent
+                            let pct = pctText(percent)
+                            var countdownText: String? = nil
+                            if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
+                                countdownText = countdown(r)
+                            }
+                            let pw = width(pct, island ? fPct : fBig)
+                            let itemW: CGFloat
+                            if island {
+                                let label = countdownText ?? w.short
+                                let lw = width(label, fLabel)
+                                var sw: CGFloat = 0
+                                if rowExpanded {
+                                    var sub: String
+                                    if let r = w.resets {
+                                        if w.key == "five_hour" {
+                                            sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
+                                        } else {
+                                            sub = "resets in " + until(r)
+                                        }
+                                    } else {
+                                        sub = w.long
+                                    }
+                                    if w.key != "five_hour" && w.key != "seven_day" {
+                                        sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
+                                    }
+                                    sw = width(sub, fSmall)
+                                }
+                                itemW = max(lw + 6 * s + bw + 6 * s + pw, sw)
+                            } else {
+                                let cw: CGFloat = countdownText.map { width($0, fLabel) + 5 * s } ?? 0
+                                itemW = cw + pw
+                            }
+                            rw += itemW
+                            if i < wins.count - 1 { rw += gap }
+                        }
+                        let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
+                        let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                        if stale, let note = rowState.errorBadge {
+                            rw += gap + width(note, fLabel)
+                        }
+                    }
+                    rw += padX
+                    rowWidths[ri] = max(rw, singleH)
+                    maxRowWidth = max(maxRowWidth, rowWidths[ri])
+                }
+            }
+
+            let totalW = ceil(max(maxRowWidth, singleH))
 
             for (ri, rowState) in rows.enumerated() {
                 if ri > 0 && splitRows { totalH += rowGap }
@@ -1858,9 +1925,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                         if island {
                             let label = countdownText ?? w.short
+                            let lw = width(label, fLabel)
                             let pw = width(pct, fPct)
-                            let bx = x + colLabelW[i] + 6 * s
-                            let px = bx + bw + 6 * s + (colPctW[i] - pw)
+                            let useLabelW = alignColumns ? colLabelW[i] : lw
+                            let usePctW = alignColumns ? colPctW[i] : pw
+                            let bx = x + useLabelW + 6 * s
+                            let px = bx + bw + 6 * s + (usePctW - pw)
                             let frac = CGFloat(max(0, min(1, percent / 100)))
                             ops.append(text(label, fLabel, dim, x, cy1))
                             ops.append {
@@ -1873,6 +1943,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 }
                             }
                             ops.append(text(pct, fPct, c, px, cy1))
+                            var subW: CGFloat = 0
                             if rowExpanded {
                                 var sub: String
                                 if let r = w.resets {
@@ -1887,17 +1958,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 if w.key != "five_hour" && w.key != "seven_day" {
                                     sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
                                 }
+                                subW = width(sub, fSmall)
                                 ops.append(text(sub, fSmall, dim, x, cy2))
                             }
-                            x = startX + colItemW[i]
+                            x = startX + (alignColumns ? colItemW[i] : max(useLabelW + 6 * s + bw + 6 * s + usePctW, subW))
                         } else {
+                            var cdW: CGFloat = 0
                             if let cd = countdownText {
+                                cdW = width(cd, fLabel)
                                 ops.append(text(cd, fLabel, dim, x, cy1))
                             }
                             let pw = width(pct, fBig)
-                            let px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
+                            let px: CGFloat
+                            if alignColumns {
+                                px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
+                                x = startX + colItemW[i]
+                            } else {
+                                let prefixW: CGFloat = countdownText != nil ? cdW + 5 * s : 0
+                                px = x + prefixW
+                                x = startX + prefixW + pw
+                            }
                             ops.append(text(pct, fBig, c, px, cy1))
-                            x = startX + colItemW[i]
                         }
                         if i < wins.count - 1 { x += gap }
                     }
@@ -2070,6 +2151,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func checkHover() {
         guard panel != nil, !dragging, !pillHidden else { return }
+        guard st.expandOnHover else { hoverTicks = 0; hovered = false; return }
         let over = NSMouseInRect(NSEvent.mouseLocation, panel.frame, false)
         hoverTicks = over ? hoverTicks + 1 : 0
         let want = hoverTicks >= 2

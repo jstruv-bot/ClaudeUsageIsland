@@ -6,16 +6,15 @@
 - **Branch:** `main`, released as **v1.4.0** (`mac/Info.plist` bumped to `1.4.0`, `ClaudeUsageIsland.exe` attached).
 - **Antigravity integration:**
   - Dual independent `UsageState` machines (`ProviderProfile.Claude` + `ProviderProfile.Antigravity`) sharing `UsageStateMachine`.
-  - `AgyClient` runs `agy usage --output-format json` (`%LOCALAPPDATA%\agy\bin\agy.exe` / `PATH` on Windows; `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, `PATH` on Mac; 20s timeout + cancellation), converts `remaining_fraction` to `% used`, and orders `5h` before `weekly` (extra groups gated by `ShowModels`).
+  - `AgyClient` runs `agy usage --output-format json` (`%LOCALAPPDATA%\agy\bin\agy.exe` / `PATH` on Windows; `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, `PATH` on Mac; 20s timeout + cancellation), converts `remaining_fraction` to `% used`, and orders `5h` before `weekly` (extra groups gated by `ShowAgyModels`, off by default).
   - `Show → Claude` and `Show → Antigravity (agy)` (`ShowAntigravity` auto-defaults to `AgyClient.ResolveBinary() != null` unless explicitly toggled).
-  - 2-row pill: Claude top row (orange tint `#D97757` alpha 34 + tight-cropped official Claude starburst icon), Antigravity bottom row (Gemini green tint `#34A853` alpha 30 + tight-cropped official Google Antigravity A-arch icon), borderless outer edges, column-aligned across rows; dual concentric tray/menu bar rings; per-row `HideWhenLimitReached`; continuous `Size` slider (`50%–200%`, `SizePercent`, migrating legacy `Small`/`Medium`/`Large`).
+  - 2-row pill: Claude top row (orange tint `#D97757` alpha 34 + tight-cropped official Claude starburst icon), Antigravity bottom row (Gemini green tint `#34A853` alpha 30 + tight-cropped official Google Antigravity A-arch icon), borderless outer edges, column-aligned unified pill when rows match width and independent stacked pills aligned to the screen anchor when row widths differ; dual concentric tray/menu bar rings; per-row `HideWhenLimitReached`; continuous `Size` slider (`50%–200%`, `SizePercent`, migrating legacy `Small`/`Medium`/`Large`).
   - Caches: `last-usage.txt` / `last-usage-agy.txt` (Windows) and `LastUsage` / `LastUsageAgy` (Mac).
 - **Windows build:** `dist\ClaudeUsageIsland.exe` is built and verified after the final C# edit.
 - **Mac:** CI only (no Mac here). Verified in CI (`47913858088`): compiles with zero warnings, smoke launch, 429/Retry-After mock test (`71.4s`), dual-row test (`Claude` + mock `agy`), expired-login cached render, and `ClaudeUsageIsland-mac.zip` attached to `v1.4.0`. Never run on a real Mac with a real login.
 
 ## Next steps
 1. Untested on real hardware: multi-monitor, click-through, menu click-toggling `Show → Claude / Antigravity`, and Mac drag/hover/menus/Open at Login.
-2. Untested on real hardware: multi-monitor, click-through, menu click-toggling `Show → Claude / Antigravity`, and Mac drag/hover/menus/Open at Login.
 
 ## Open questions for the user
 - None pending.
