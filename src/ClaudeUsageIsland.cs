@@ -55,6 +55,7 @@ namespace ClaudeUsageIsland
         public bool ShowSession = true, ShowWeekly = true, ShowModels = true, ShowAgyModels = false;
         public bool ShowClaude = true;
         public bool? ShowAntigravity = null;
+        public string TopProvider = "Claude";  // Claude | Antigravity
         public int Opacity = 95;
         public int RefreshSeconds = 300;
         public bool ClickThrough = false;
@@ -106,6 +107,7 @@ namespace ClaudeUsageIsland
                         case "ShowAgyModels": if (bool.TryParse(v, out b)) s.ShowAgyModels = b; break;
                         case "ShowClaude": if (bool.TryParse(v, out b)) s.ShowClaude = b; break;
                         case "ShowAntigravity": if (bool.TryParse(v, out b)) s.ShowAntigravity = b; break;
+                        case "TopProvider": s.TopProvider = (v == "Antigravity") ? "Antigravity" : "Claude"; break;
                         case "Opacity": if (int.TryParse(v, out n)) s.Opacity = Math.Max(20, Math.Min(100, n)); break;
                         case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(120, n); break;
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
@@ -141,6 +143,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("ShowAgyModels=" + ShowAgyModels);
                 sb.AppendLine("ShowClaude=" + ShowClaude);
                 if (ShowAntigravity.HasValue) sb.AppendLine("ShowAntigravity=" + ShowAntigravity.Value);
+                sb.AppendLine("TopProvider=" + TopProvider);
                 sb.AppendLine("Opacity=" + Opacity);
                 sb.AppendLine("RefreshSeconds=" + RefreshSeconds);
                 sb.AppendLine("ClickThrough=" + ClickThrough);
@@ -2003,8 +2006,16 @@ namespace ClaudeUsageIsland
             allHidden = false;
             nextResetUtc = null;
             List<UsageState> enabled = new List<UsageState>();
-            if (ProviderEnabled(ProviderId.Claude)) enabled.Add(claudeState);
-            if (ProviderEnabled(ProviderId.Antigravity)) enabled.Add(agyState);
+            if (settings.TopProvider == "Antigravity")
+            {
+                if (ProviderEnabled(ProviderId.Antigravity)) enabled.Add(agyState);
+                if (ProviderEnabled(ProviderId.Claude)) enabled.Add(claudeState);
+            }
+            else
+            {
+                if (ProviderEnabled(ProviderId.Claude)) enabled.Add(claudeState);
+                if (ProviderEnabled(ProviderId.Antigravity)) enabled.Add(agyState);
+            }
 
             List<UsageState> visible = new List<UsageState>();
             int hiddenCount = 0;
@@ -2731,7 +2742,11 @@ namespace ClaudeUsageIsland
             // NotifyIcon.Text has a hard 63-char limit; ensure any active error badge isn't clipped off.
             string tip;
             if (showC && showA)
-                tip = FormatTrayLine("Claude", claudeState, nowUtc) + "\n" + FormatTrayLine("Agy", agyState, nowUtc);
+            {
+                tip = settings.TopProvider == "Antigravity"
+                    ? (FormatTrayLine("Agy", agyState, nowUtc) + "\n" + FormatTrayLine("Claude", claudeState, nowUtc))
+                    : (FormatTrayLine("Claude", claudeState, nowUtc) + "\n" + FormatTrayLine("Agy", agyState, nowUtc));
+            }
             else if (showC)
                 tip = FormatSingleTrayTip(claudeState, nowUtc);
             else if (showA)
@@ -2894,17 +2909,35 @@ namespace ClaudeUsageIsland
             bool showC = ProviderEnabled(ProviderId.Claude);
             bool showA = ProviderEnabled(ProviderId.Antigravity);
 
-            if (showC)
+            if (settings.TopProvider == "Antigravity")
             {
-                ToolStripMenuItem infoC = new ToolStripMenuItem(FormatProviderMenuStatus(claudeState, nowUtc));
-                infoC.Enabled = false;
-                menu.Items.Add(infoC);
+                if (showA)
+                {
+                    ToolStripMenuItem infoA = new ToolStripMenuItem(FormatProviderMenuStatus(agyState, nowUtc));
+                    infoA.Enabled = false;
+                    menu.Items.Add(infoA);
+                }
+                if (showC)
+                {
+                    ToolStripMenuItem infoC = new ToolStripMenuItem(FormatProviderMenuStatus(claudeState, nowUtc));
+                    infoC.Enabled = false;
+                    menu.Items.Add(infoC);
+                }
             }
-            if (showA)
+            else
             {
-                ToolStripMenuItem infoA = new ToolStripMenuItem(FormatProviderMenuStatus(agyState, nowUtc));
-                infoA.Enabled = false;
-                menu.Items.Add(infoA);
+                if (showC)
+                {
+                    ToolStripMenuItem infoC = new ToolStripMenuItem(FormatProviderMenuStatus(claudeState, nowUtc));
+                    infoC.Enabled = false;
+                    menu.Items.Add(infoC);
+                }
+                if (showA)
+                {
+                    ToolStripMenuItem infoA = new ToolStripMenuItem(FormatProviderMenuStatus(agyState, nowUtc));
+                    infoA.Enabled = false;
+                    menu.Items.Add(infoA);
+                }
             }
             if (!showC && !showA)
             {
@@ -2931,6 +2964,10 @@ namespace ClaudeUsageIsland
             ToolStripMenuItem show = new ToolStripMenuItem("Show");
             show.DropDownItems.Add(Item("Claude", showC, delegate { ToggleProvider(ProviderId.Claude, !showC); }));
             show.DropDownItems.Add(Item("Antigravity (agy)", showA, delegate { ToggleProvider(ProviderId.Antigravity, !showA); }));
+            ToolStripMenuItem topRow = new ToolStripMenuItem("Top row");
+            topRow.DropDownItems.Add(Item("Claude", settings.TopProvider != "Antigravity", delegate { settings.TopProvider = "Claude"; Changed(); }));
+            topRow.DropDownItems.Add(Item("Antigravity (agy)", settings.TopProvider == "Antigravity", delegate { settings.TopProvider = "Antigravity"; Changed(); }));
+            show.DropDownItems.Add(topRow);
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Session limit (5h)", settings.ShowSession, delegate { settings.ShowSession = !settings.ShowSession; Changed(); }));
             show.DropDownItems.Add(Item("Weekly limit (7d)", settings.ShowWeekly, delegate { settings.ShowWeekly = !settings.ShowWeekly; Changed(); }));

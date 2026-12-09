@@ -15,7 +15,7 @@ final class Settings {
         d.register(defaults: [
             "Style": "Island",
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true, "ShowAgyModels": false,
-            "ShowClaude": true,
+            "ShowClaude": true, "TopProvider": "Claude",
             "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
             "HideWhenLimitReached": false,
@@ -41,6 +41,10 @@ final class Settings {
     var showModels: Bool { get { d.bool(forKey: "ShowModels") } set { d.set(newValue, forKey: "ShowModels") } }
     var showAgyModels: Bool { get { d.bool(forKey: "ShowAgyModels") } set { d.set(newValue, forKey: "ShowAgyModels") } }
     var showClaude: Bool { get { d.bool(forKey: "ShowClaude") } set { d.set(newValue, forKey: "ShowClaude") } }
+    var topProvider: String {
+        get { d.string(forKey: "TopProvider") == "Antigravity" ? "Antigravity" : "Claude" }
+        set { d.set(newValue == "Antigravity" ? "Antigravity" : "Claude", forKey: "TopProvider") }
+    }
     var showAntigravity: Bool? {
         get { d.object(forKey: "ShowAntigravity") as? Bool }
         set {
@@ -1665,8 +1669,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func activeVisibleRows(_ nowUtc: Date) -> (rows: [UsageState], allHidden: Bool, nextReset: Date?) {
         var enabled: [UsageState] = []
-        if providerEnabled(.claude) { enabled.append(claudeState) }
-        if providerEnabled(.antigravity) { enabled.append(agyState) }
+        if st.topProvider == "Antigravity" {
+            if providerEnabled(.antigravity) { enabled.append(agyState) }
+            if providerEnabled(.claude) { enabled.append(claudeState) }
+        } else {
+            if providerEnabled(.claude) { enabled.append(claudeState) }
+            if providerEnabled(.antigravity) { enabled.append(agyState) }
+        }
         var visible: [UsageState] = []
         var hiddenCount = 0
         var nextReset: Date? = nil
@@ -2276,7 +2285,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if showC && showA {
             let cStr = cPct.map { pctText($0) } ?? "—"
             let aStr = aPct.map { pctText($0) } ?? "—"
-            button.title = (cPct != nil || aPct != nil) ? " \(cStr) · \(aStr)" : ""
+            let pair = st.topProvider == "Antigravity" ? " \(aStr) · \(cStr)" : " \(cStr) · \(aStr)"
+            button.title = (cPct != nil || aPct != nil) ? pair : ""
         } else if showC {
             button.title = cPct.map { " " + pctText($0) } ?? ""
         } else if showA {
@@ -2286,13 +2296,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         var sections: [String] = []
-        if showC {
-            let lines = formatProviderTip("Claude", claudeState, nowUtc)
-            sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Claude: loading")
-        }
-        if showA {
-            let lines = formatProviderTip("Antigravity (agy)", agyState, nowUtc)
-            sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Antigravity (agy): loading")
+        let orderedProviders: [ProviderId] = st.topProvider == "Antigravity" ? [.antigravity, .claude] : [.claude, .antigravity]
+        for pid in orderedProviders {
+            if pid == .claude && showC {
+                let lines = formatProviderTip("Claude", claudeState, nowUtc)
+                sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Claude: loading")
+            } else if pid == .antigravity && showA {
+                let lines = formatProviderTip("Antigravity (agy)", agyState, nowUtc)
+                sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Antigravity (agy): loading")
+            }
         }
         button.toolTip = sections.isEmpty ? "Claude Usage Island (no providers shown)" : sections.joined(separator: "\n\n")
     }
@@ -2337,11 +2349,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let showC = providerEnabled(.claude)
         let showA = providerEnabled(.antigravity)
 
-        if showC {
-            menu.addItem(NSMenuItem(title: formatProviderMenuStatus(claudeState, nowUtc), action: nil, keyEquivalent: ""))
-        }
-        if showA {
-            menu.addItem(NSMenuItem(title: formatProviderMenuStatus(agyState, nowUtc), action: nil, keyEquivalent: ""))
+        let menuProviders: [ProviderId] = st.topProvider == "Antigravity" ? [.antigravity, .claude] : [.claude, .antigravity]
+        for pid in menuProviders {
+            if pid == .claude && showC {
+                menu.addItem(NSMenuItem(title: formatProviderMenuStatus(claudeState, nowUtc), action: nil, keyEquivalent: ""))
+            } else if pid == .antigravity && showA {
+                menu.addItem(NSMenuItem(title: formatProviderMenuStatus(agyState, nowUtc), action: nil, keyEquivalent: ""))
+            }
         }
         if !showC && !showA {
             menu.addItem(NSMenuItem(title: "No providers shown", action: nil, keyEquivalent: ""))
@@ -2367,6 +2381,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(submenu("Show", [
             ActionItem("Claude", checked: showC) { [unowned self] in self.toggleProvider(.claude, enable: !showC) },
             ActionItem("Antigravity (agy)", checked: showA) { [unowned self] in self.toggleProvider(.antigravity, enable: !showA) },
+            submenu("Top row", [
+                ActionItem("Claude", checked: st.topProvider != "Antigravity") { [unowned self] in self.st.topProvider = "Claude"; self.changed() },
+                ActionItem("Antigravity (agy)", checked: st.topProvider == "Antigravity") { [unowned self] in self.st.topProvider = "Antigravity"; self.changed() },
+            ]),
             .separator(),
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
