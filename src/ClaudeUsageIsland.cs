@@ -1949,6 +1949,40 @@ namespace ClaudeUsageIsland
             return p;
         }
 
+        static GraphicsPath SteppedRounded(int w0, int w1, int H, float splitH, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float left = 0.5f, top = 0.5f, bottom = H - 0.5f;
+            float right0 = w0 - 0.5f, right1 = w1 - 0.5f;
+            if (w0 > w1)
+            {
+                float yMid = (float)Math.Round(splitH) - 0.5f;
+                float r = Math.Min(radius, Math.Min(Math.Min(yMid - top, bottom - yMid) / 2f, right0 - right1));
+                float d = r * 2f;
+                p.AddArc(left, top, d, d, 180, 90);
+                p.AddArc(right0 - d, top, d, d, 270, 90);
+                p.AddArc(right0 - d, yMid - d, d, d, 0, 90);
+                p.AddLine(right0 - r, yMid, right1, yMid);
+                p.AddArc(right1 - d, bottom - d, d, d, 0, 90);
+                p.AddArc(left, bottom - d, d, d, 90, 90);
+                p.CloseFigure();
+            }
+            else
+            {
+                float yMid = (float)Math.Round(splitH) + 0.5f;
+                float r = Math.Min(radius, Math.Min(Math.Min(yMid - top, bottom - yMid) / 2f, right1 - right0));
+                float d = r * 2f;
+                p.AddArc(left, top, d, d, 180, 90);
+                p.AddArc(right0 - d, top, d, d, 270, 90);
+                p.AddLine(right0, top + r, right0, yMid);
+                p.AddArc(right1 - d, yMid, d, d, 270, 90);
+                p.AddArc(right1 - d, bottom - d, d, d, 0, 90);
+                p.AddArc(left, bottom - d, d, d, 90, 90);
+                p.CloseFigure();
+            }
+            return p;
+        }
+
         static string FormatAgo(DateTime utc, DateTime nowUtc)
         {
             TimeSpan d = nowUtc - utc;
@@ -1978,7 +2012,7 @@ namespace ClaudeUsageIsland
         {
             public string Label, Pct, Countdown, Sub;
             public double Percent, Frac;
-            public float LabelW, PctW, SubW, CdW, NaturalW;
+            public float LabelW, PctW, SubW, CdW;
         }
 
         List<RectangleF> hitBands = new List<RectangleF>();
@@ -2107,7 +2141,7 @@ namespace ClaudeUsageIsland
                 float singleH = (island ? 30f : 26f) * s;
                 float maxRowWidth = 0f;
                 float totalH = 0f;
-                bool splitRows = false;
+                bool stepped = false;
 
                 if (rows.Count == 0)
                 {
@@ -2197,7 +2231,6 @@ namespace ClaudeUsageIsland
                                     cell.SubW = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
                                     if (cell.SubW > colSubW[i]) colSubW[i] = cell.SubW;
                                 }
-                                cell.NaturalW = Math.Max(cell.LabelW + 6f * s + bw + 6f * s + cell.PctW, cell.SubW);
                             }
                             else
                             {
@@ -2208,7 +2241,6 @@ namespace ClaudeUsageIsland
                                     colHasCd[i] = true;
                                     if (cell.CdW > colLabelW[i]) colLabelW[i] = cell.CdW;
                                 }
-                                cell.NaturalW = (countdown != null ? cell.CdW + 5f * s : 0f) + cell.PctW;
                             }
                             rowCells[ri][i] = cell;
                         }
@@ -2222,58 +2254,38 @@ namespace ClaudeUsageIsland
                     }
 
                     float[] alignedRowW = new float[rows.Count];
-                    float[] naturalRowW = new float[rows.Count];
-                    float minAlignedW = float.MaxValue, maxAlignedW = 0f;
-                    float minNaturalW = float.MaxValue, maxNaturalW = 0f;
+                    float maxAlignedW = 0f;
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
                         List<UsageWindow> wins = rowWins[ri];
-                        float baseW = padX + iconSize + iconGap + padX;
-                        float aw = baseW, nw = baseW;
+                        float aw = padX + iconSize + iconGap + padX;
                         if (wins.Count == 0)
                         {
                             aw += emptyMsgW[ri];
-                            nw += emptyMsgW[ri];
                         }
                         else
                         {
                             for (int i = 0; i < wins.Count; i++)
                             {
                                 aw += colItemW[i];
-                                nw += rowCells[ri][i].NaturalW;
-                                if (i < wins.Count - 1) { aw += gap; nw += gap; }
+                                if (i < wins.Count - 1) aw += gap;
                             }
                             if (staleBadgeW[ri] > 0f)
-                            {
                                 aw += gap + staleBadgeW[ri];
-                                nw += gap + staleBadgeW[ri];
-                            }
                         }
                         alignedRowW[ri] = Math.Max(aw, singleH);
-                        naturalRowW[ri] = Math.Max(nw, singleH);
-                        if (alignedRowW[ri] < minAlignedW) minAlignedW = alignedRowW[ri];
                         if (alignedRowW[ri] > maxAlignedW) maxAlignedW = alignedRowW[ri];
-                        if (naturalRowW[ri] < minNaturalW) minNaturalW = naturalRowW[ri];
-                        if (naturalRowW[ri] > maxNaturalW) maxNaturalW = naturalRowW[ri];
                     }
 
-                    splitRows = rows.Count > 1 && (maxAlignedW - minAlignedW) > 1.5f;
-                    int hAlign = splitRows ? HorizontalAnchorAlign() : -1;
-                    bool alignColumns = !splitRows || hAlign < 0;
-                    if (!alignColumns && (maxNaturalW - minNaturalW) <= 1.5f)
-                    {
-                        splitRows = false;
-                        alignColumns = true;
-                    }
-                    float[] rowWidths = alignColumns ? alignedRowW : naturalRowW;
-                    maxRowWidth = alignColumns ? maxAlignedW : maxNaturalW;
-                    float rowGap = splitRows ? 3f * s : 0f;
-
+                    maxRowWidth = maxAlignedW;
                     int totalW = Math.Max(R(maxRowWidth), R(singleH));
+                    float baseRadius = (rows.Count > 1 ? 11f : 15f) * s;
+                    int r0W = rows.Count > 0 ? R(alignedRowW[0]) : totalW;
+                    int r1W = rows.Count > 1 ? R(alignedRowW[1]) : totalW;
+                    stepped = rows.Count == 2 && Math.Abs(r0W - r1W) >= Math.Ceiling(baseRadius);
 
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        if (ri > 0 && splitRows) totalH += rowGap;
                         UsageState st = rows[ri];
                         List<UsageWindow> wins = rowWins[ri];
                         bool rowExpanded = expanded && wins.Count > 0;
@@ -2288,23 +2300,15 @@ namespace ClaudeUsageIsland
                         int alpha = quiet ? 115 : 255;
                         Color dim = Color.FromArgb(alpha, DimColor), track = Color.FromArgb(alpha, TrackColor);
 
-                        float bandW = splitRows ? (float)R(rowWidths[ri]) : (float)totalW;
-                        float bandX = 0f;
-                        if (splitRows)
-                        {
-                            if (hAlign > 0) bandX = totalW - bandW;
-                            else if (hAlign == 0) bandX = (totalW - bandW) / 2f;
-                        }
-
                         RowBand band = new RowBand();
-                        band.Left = bandX;
+                        band.Left = 0f;
                         band.Top = rowTop;
-                        band.Width = bandW;
+                        band.Width = stepped ? (float)R(alignedRowW[ri]) : (float)totalW;
                         band.Height = rh;
                         band.Tint = st.Profile.Id == ProviderId.Antigravity ? AgyTint : ClaudeTint;
                         bands.Add(band);
 
-                        float x = bandX + padX;
+                        float x = padX;
                         float icx = x + iconSize / 2f;
                         float icy = cy1;
                         int iconAlpha = alpha;
@@ -2337,10 +2341,8 @@ namespace ClaudeUsageIsland
                                     string label = cell.Label;
                                     float lw = cell.LabelW;
                                     float pw = cell.PctW;
-                                    float useLabelW = alignColumns ? colLabelW[i] : lw;
-                                    float usePctW = alignColumns ? colPctW[i] : pw;
-                                    float lx = x, bx = x + useLabelW + 6f * s;
-                                    float px = bx + bw + 6f * s + (usePctW - pw);
+                                    float lx = x, bx = x + colLabelW[i] + 6f * s;
+                                    float px = bx + bw + 6f * s + (colPctW[i] - pw);
                                     double frac = cell.Frac;
                                     string pct = cell.Pct;
                                     ops.Add(delegate(Graphics gg)
@@ -2363,7 +2365,7 @@ namespace ClaudeUsageIsland
                                         float sx = x;
                                         ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(sub, fSmall, b, new RectangleF(sx, cy2 - 8f * s, swCopy + 4, 16f * s), sf); });
                                     }
-                                    x = startX + (alignColumns ? colItemW[i] : cell.NaturalW);
+                                    x = startX + colItemW[i];
                                 }
                                 else
                                 {
@@ -2378,18 +2380,8 @@ namespace ClaudeUsageIsland
                                     }
                                     float pw = cell.PctW;
                                     string pct = cell.Pct;
-                                    float px;
-                                    if (alignColumns)
-                                    {
-                                        px = x + (colHasCd[i] ? colLabelW[i] + 5f * s : 0f) + (colPctW[i] - pw);
-                                        x = startX + colItemW[i];
-                                    }
-                                    else
-                                    {
-                                        float prefixW = cell.Countdown != null ? cell.CdW + 5f * s : 0f;
-                                        px = x + prefixW;
-                                        x = startX + cell.NaturalW;
-                                    }
+                                    float px = x + (colHasCd[i] ? colLabelW[i] + 5f * s : 0f) + (colPctW[i] - pw);
+                                    x = startX + colItemW[i];
                                     ops.Add(delegate(Graphics gg) { using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fBig, b, new RectangleF(px, yTop, pw + 4, hh), sf); });
                                 }
                                 if (i < wins.Count - 1) x += gap;
@@ -2414,55 +2406,36 @@ namespace ClaudeUsageIsland
                 if (draw)
                 {
                     g.Clear(Color.Transparent);
-                    if (splitRows)
+                    float radius = Math.Min(H / 2f, (bands.Count > 1 ? 11f : 15f) * s);
+                    using (GraphicsPath p = (stepped && bands.Count == 2)
+                        ? SteppedRounded((int)bands[0].Width, (int)bands[1].Width, H, bands[0].Height, radius)
+                        : Rounded(new RectangleF(0.5f, 0.5f, W - 1f, H - 1f), radius))
                     {
+                        using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
+                        GraphicsState saved = g.Save();
+                        g.SetClip(p, CombineMode.Intersect);
                         for (int bi = 0; bi < bands.Count; bi++)
                         {
                             RowBand band = bands[bi];
-                            RectangleF br = new RectangleF(band.Left + 0.5f, band.Top + 0.5f, band.Width - 1f, band.Height - 1f);
-                            float bradius = Math.Min(br.Height / 2f, 15f * s);
-                            using (GraphicsPath bp = Rounded(br, bradius))
-                            {
-                                using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, bp);
-                                using (SolidBrush tb = new SolidBrush(band.Tint)) g.FillPath(tb, bp);
-                            }
+                            using (SolidBrush tb = new SolidBrush(band.Tint))
+                                g.FillRectangle(tb, 0f, band.Top, band.Width, band.Height);
                         }
+                        if (bands.Count > 1)
+                        {
+                            float splitY = (float)Math.Round(bands[0].Top + bands[0].Height) + 0.5f;
+                            float seamW = Math.Min(bands[0].Width, bands[1].Width) - 0.5f;
+                            using (Pen divPen = new Pen(DividerColor, 1f))
+                                g.DrawLine(divPen, 0.5f, splitY, seamW, splitY);
+                        }
+                        g.Restore(saved);
+
                         foreach (Action<Graphics> op in ops) op(g);
                     }
-                    else
-                    {
-                        RectangleF rr = new RectangleF(0.5f, 0.5f, W - 1f, H - 1f);
-                        float radius = Math.Min(H / 2f, (bands.Count > 1 ? 11f : 15f) * s);
-                        using (GraphicsPath p = Rounded(rr, radius))
-                        {
-                            using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
-                            GraphicsState saved = g.Save();
-                            g.SetClip(p, CombineMode.Intersect);
-                            for (int bi = 0; bi < bands.Count; bi++)
-                            {
-                                RowBand band = bands[bi];
-                                using (SolidBrush tb = new SolidBrush(band.Tint))
-                                    g.FillRectangle(tb, 0f, band.Top, W, band.Height);
-                            }
-                            if (bands.Count > 1)
-                            {
-                                float splitY = (float)Math.Round(bands[0].Top + bands[0].Height) + 0.5f;
-                                using (Pen divPen = new Pen(DividerColor, 1f))
-                                    g.DrawLine(divPen, 0.5f, splitY, W - 0.5f, splitY);
-                            }
-                            g.Restore(saved);
-
-                            foreach (Action<Graphics> op in ops) op(g);
-                        }
-                    }
                     hitBands.Clear();
-                    if (splitRows)
+                    if (stepped && bands.Count == 2)
                     {
-                        for (int bi = 0; bi < bands.Count; bi++)
-                        {
-                            RowBand band = bands[bi];
-                            hitBands.Add(new RectangleF(band.Left, band.Top - 2f * s, band.Width, band.Height + 4f * s));
-                        }
+                        hitBands.Add(new RectangleF(0, bands[0].Top, bands[0].Width, bands[0].Height + 1f));
+                        hitBands.Add(new RectangleF(0, bands[1].Top - 1f, bands[1].Width, bands[1].Height + 1f));
                     }
                     else
                     {
@@ -2609,15 +2582,6 @@ namespace ClaudeUsageIsland
         {
             Point a = AnchorPoint();
             return RectAt(a, actual, Screen.FromPoint(a).WorkingArea).Location;
-        }
-
-        int HorizontalAnchorAlign()
-        {
-            Point a = AnchorPoint();
-            Rectangle wa = Screen.FromPoint(a).WorkingArea;
-            if (a.X < wa.Left + wa.Width / 3) return -1;
-            if (a.X > wa.Left + wa.Width * 2 / 3) return 1;
-            return 0;
         }
 
         // Form.Bounds isn't updated when UpdateLayeredWindow moves or resizes the window, so ask Windows.

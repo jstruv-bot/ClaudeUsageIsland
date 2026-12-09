@@ -1294,31 +1294,48 @@ final class IslandView: NSView {
     weak var controller: AppController?
     var ops: [() -> Void] = []
     var bands: [RowBand] = []
-    var splitRows: Bool = false
-    var rowScale: CGFloat = 1
+    var stepped: Bool = false
     var radius: CGFloat = 15
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    private func steppedPath(w0: CGFloat, w1: CGFloat, H: CGFloat, splitH: CGFloat, radius: CGFloat) -> NSBezierPath {
+        let p = NSBezierPath()
+        let left: CGFloat = 0.5, top: CGFloat = 0.5, bottom: CGFloat = H - 0.5
+        let right0 = w0 - 0.5, right1 = w1 - 0.5
+        if w0 > w1 {
+            let yMid = round(splitH) - 0.5
+            let r = min(radius, min(yMid - top, bottom - yMid) / 2, right0 - right1)
+            p.move(to: NSPoint(x: left, y: yMid))
+            p.appendArc(from: NSPoint(x: left, y: top), to: NSPoint(x: right0, y: top), radius: r)
+            p.appendArc(from: NSPoint(x: right0, y: top), to: NSPoint(x: right0, y: yMid), radius: r)
+            p.appendArc(from: NSPoint(x: right0, y: yMid), to: NSPoint(x: right1, y: yMid), radius: r)
+            p.line(to: NSPoint(x: right1, y: yMid))
+            p.appendArc(from: NSPoint(x: right1, y: bottom), to: NSPoint(x: left, y: bottom), radius: r)
+            p.appendArc(from: NSPoint(x: left, y: bottom), to: NSPoint(x: left, y: yMid), radius: r)
+            p.close()
+        } else {
+            let yMid = round(splitH) + 0.5
+            let r = min(radius, min(yMid - top, bottom - yMid) / 2, right1 - right0)
+            p.move(to: NSPoint(x: left, y: yMid))
+            p.appendArc(from: NSPoint(x: left, y: top), to: NSPoint(x: right0, y: top), radius: r)
+            p.appendArc(from: NSPoint(x: right0, y: top), to: NSPoint(x: right0, y: yMid), radius: r)
+            p.line(to: NSPoint(x: right0, y: yMid))
+            p.appendArc(from: NSPoint(x: right1, y: yMid), to: NSPoint(x: right1, y: bottom), radius: r)
+            p.appendArc(from: NSPoint(x: right1, y: bottom), to: NSPoint(x: left, y: bottom), radius: r)
+            p.appendArc(from: NSPoint(x: left, y: bottom), to: NSPoint(x: left, y: yMid), radius: r)
+            p.close()
+        }
+        return p
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.set()
         bounds.fill(using: .copy)
-        if splitRows {
-            for band in bands {
-                let r = band.rect.insetBy(dx: 0.5, dy: 0.5)
-                let rad = min(r.height / 2, 15 * rowScale)
-                let p = NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad)
-                bgColor.setFill()
-                p.fill()
-                band.tint.setFill()
-                p.fill()
-            }
-            for op in ops { op() }
-            return
-        }
-        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        let p: NSBezierPath = (stepped && bands.count == 2)
+            ? steppedPath(w0: bands[0].rect.width, w1: bands[1].rect.width, H: bounds.height, splitH: bands[0].rect.height, radius: radius)
+            : NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         bgColor.setFill()
         p.fill()
 
@@ -1330,9 +1347,10 @@ final class IslandView: NSView {
         }
         if bands.count > 1 {
             let splitY = round(bands[0].rect.maxY) + 0.5
+            let seamW = min(bands[0].rect.width, bands[1].rect.width) - 0.5
             let seam = NSBezierPath()
             seam.move(to: NSPoint(x: 0.5, y: splitY))
-            seam.line(to: NSPoint(x: bounds.width - 0.5, y: splitY))
+            seam.line(to: NSPoint(x: seamW, y: splitY))
             dividerColor.setStroke()
             seam.lineWidth = 1
             seam.stroke()
@@ -1344,7 +1362,7 @@ final class IslandView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        if splitRows {
+        if stepped {
             return bands.contains(where: { $0.rect.contains(local) }) ? super.hitTest(point) : nil
         }
         return bounds.contains(local) ? super.hitTest(point) : nil
@@ -1715,7 +1733,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var pctW: CGFloat = 0
         var subW: CGFloat = 0
         var cdW: CGFloat = 0
-        var naturalW: CGFloat = 0
     }
 
     func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
@@ -1743,7 +1760,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var bands: [RowBand] = []
         var maxRowWidth: CGFloat = 0
         var totalH: CGFloat = 0
-        var splitRows = false
+        var stepped = false
 
         if rows.isEmpty {
             let rh = singleH
@@ -1820,7 +1837,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             cell.subW = width(sub, fSmall)
                             colSubW[i] = max(colSubW[i], cell.subW)
                         }
-                        cell.naturalW = max(cell.labelW + 6 * s + bw + 6 * s + cell.pctW, cell.subW)
                     } else {
                         if let cd = countdownText {
                             cell.countdown = cd
@@ -1828,7 +1844,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             colHasCd[i] = true
                             colLabelW[i] = max(colLabelW[i], cell.cdW)
                         }
-                        cell.naturalW = (countdownText != nil ? cell.cdW + 5 * s : 0) + cell.pctW
                     }
                     cells.append(cell)
                 }
@@ -1844,49 +1859,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             var alignedRowW = [CGFloat](repeating: 0, count: rows.count)
-            var naturalRowW = [CGFloat](repeating: 0, count: rows.count)
-            var minAlignedW = CGFloat.greatestFiniteMagnitude, maxAlignedW: CGFloat = 0
-            var minNaturalW = CGFloat.greatestFiniteMagnitude, maxNaturalW: CGFloat = 0
+            var maxAlignedW: CGFloat = 0
             for ri in rows.indices {
                 let wins = rowWins[ri]
-                let baseW = padX + iconSize + iconGap + padX
-                var aw = baseW, nw = baseW
+                var aw = padX + iconSize + iconGap + padX
                 if wins.isEmpty {
                     aw += emptyMsgW[ri]
-                    nw += emptyMsgW[ri]
                 } else {
                     for i in wins.indices {
                         aw += colItemW[i]
-                        nw += rowCells[ri][i].naturalW
-                        if i < wins.count - 1 { aw += gap; nw += gap }
+                        if i < wins.count - 1 { aw += gap }
                     }
                     if staleBadgeW[ri] > 0 {
                         aw += gap + staleBadgeW[ri]
-                        nw += gap + staleBadgeW[ri]
                     }
                 }
                 alignedRowW[ri] = max(aw, singleH)
-                naturalRowW[ri] = max(nw, singleH)
-                minAlignedW = min(minAlignedW, alignedRowW[ri])
                 maxAlignedW = max(maxAlignedW, alignedRowW[ri])
-                minNaturalW = min(minNaturalW, naturalRowW[ri])
-                maxNaturalW = max(maxNaturalW, naturalRowW[ri])
             }
 
-            splitRows = rows.count > 1 && (maxAlignedW - minAlignedW) > 1.5
-            let hAlign = splitRows ? horizontalAnchorAlign() : -1
-            var alignColumns = !splitRows || hAlign < 0
-            if !alignColumns && (maxNaturalW - minNaturalW) <= 1.5 {
-                splitRows = false
-                alignColumns = true
-            }
-            let rowWidths = alignColumns ? alignedRowW : naturalRowW
-            maxRowWidth = alignColumns ? maxAlignedW : maxNaturalW
-            let rowGap: CGFloat = splitRows ? 3 * s : 0
+            maxRowWidth = maxAlignedW
             let totalW = ceil(max(maxRowWidth, singleH))
+            let baseRadius: CGFloat = (rows.count > 1 ? 11 : 15) * s
+            stepped = rows.count == 2 && abs(ceil(alignedRowW[0]) - ceil(alignedRowW[1])) >= ceil(baseRadius)
 
             for (ri, rowState) in rows.enumerated() {
-                if ri > 0 && splitRows { totalH += rowGap }
                 let wins = rowWins[ri]
                 let rowExpanded = expanded && !wins.isEmpty
                 let rowTop = totalH
@@ -1900,20 +1897,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let alpha: CGFloat = quiet ? 115 / 255 : 1
                 let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
 
-                let bandW = splitRows ? ceil(rowWidths[ri]) : totalW
-                let bandX: CGFloat
-                if splitRows {
-                    if hAlign > 0 { bandX = totalW - bandW }
-                    else if hAlign == 0 { bandX = (totalW - bandW) / 2 }
-                    else { bandX = 0 }
-                } else {
-                    bandX = 0
-                }
-
+                let bandW = stepped ? ceil(alignedRowW[ri]) : totalW
                 let isAgy = rowState.profile.id == .antigravity
-                bands.append(RowBand(rect: NSRect(x: bandX, y: rowTop, width: bandW, height: rh), tint: isAgy ? agyTint : claudeTint))
+                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: isAgy ? agyTint : claudeTint))
 
-                var x = bandX + padX
+                var x = padX
                 let icx = x + iconSize / 2
                 let icy = cy1
                 let iconAlpha = alpha
@@ -1934,10 +1922,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         if island {
                             let label = cell.label
                             let pw = cell.pctW
-                            let useLabelW = alignColumns ? colLabelW[i] : cell.labelW
-                            let usePctW = alignColumns ? colPctW[i] : pw
-                            let bx = x + useLabelW + 6 * s
-                            let px = bx + bw + 6 * s + (usePctW - pw)
+                            let bx = x + colLabelW[i] + 6 * s
+                            let px = bx + bw + 6 * s + (colPctW[i] - pw)
                             let frac = cell.frac
                             ops.append(text(label, fLabel, dim, x, cy1))
                             ops.append {
@@ -1953,21 +1939,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             if rowExpanded {
                                 ops.append(text(cell.sub, fSmall, dim, x, cy2))
                             }
-                            x = startX + (alignColumns ? colItemW[i] : cell.naturalW)
+                            x = startX + colItemW[i]
                         } else {
                             if let cd = cell.countdown {
                                 ops.append(text(cd, fLabel, dim, x, cy1))
                             }
                             let pw = cell.pctW
-                            let px: CGFloat
-                            if alignColumns {
-                                px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
-                                x = startX + colItemW[i]
-                            } else {
-                                let prefixW: CGFloat = cell.countdown != nil ? cell.cdW + 5 * s : 0
-                                px = x + prefixW
-                                x = startX + cell.naturalW
-                            }
+                            let px = x + (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + (colPctW[i] - pw)
+                            x = startX + colItemW[i]
                             ops.append(text(cell.pct, fBig, c, px, cy1))
                         }
                         if i < wins.count - 1 { x += gap }
@@ -1983,7 +1962,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let finalSize = NSSize(width: ceil(max(maxRowWidth, singleH)), height: ceil(totalH))
-        return (finalSize, bands, splitRows, ops)
+        return (finalSize, bands, stepped, ops)
     }
 
     private func isReset(_ w: UsageWindow, _ nowUtc: Date) -> Bool {
@@ -2032,10 +2011,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let expanded = hovered && st.expandOnHover && anyRowHasWindows(rows)
-        let (size, bands, splitRows, ops) = layout(rows: rows, expanded: expanded)
+        let (size, bands, stepped, ops) = layout(rows: rows, expanded: expanded)
         view.bands = bands
-        view.splitRows = splitRows
-        view.rowScale = scale
+        view.stepped = stepped
         view.ops = ops
         view.radius = min(size.height / 2, (bands.count > 1 ? 11 : 15) * scale)
         let origin = placement(size)
@@ -2092,14 +2070,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return rectAt(a, size, screen(for: a).visibleFrame).origin
     }
 
-    func horizontalAnchorAlign() -> Int {
-        let a = anchorPoint()
-        let vf = screen(for: a).visibleFrame
-        if a.x < vf.minX + vf.width / 3 { return -1 }
-        if a.x > vf.minX + vf.width * 2 / 3 { return 1 }
-        return 0
-    }
-
     // MARK: input
 
     func mouseDown(_ e: NSEvent) {
@@ -2142,11 +2112,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func cursorOverPill() -> Bool {
         let mouse = NSEvent.mouseLocation
         guard NSMouseInRect(mouse, panel.frame, false) else { return false }
-        guard view.splitRows, !view.bands.isEmpty else { return true }
+        guard view.stepped, !view.bands.isEmpty else { return true }
         let winPt = panel.convertPoint(fromScreen: mouse)
         let local = view.convert(winPt, from: nil)
-        let padY = 2 * scale
-        return view.bands.contains { $0.rect.insetBy(dx: 0, dy: -padY).contains(local) }
+        return view.bands.contains { $0.rect.insetBy(dx: 0, dy: -1).contains(local) }
     }
 
     @objc func checkHover() {
@@ -2200,10 +2169,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let showStaleDot = (showC && claudeState.snapshot != nil && claudeState.errorBadge != nil) ||
                            (showA && agyState.snapshot != nil && agyState.errorBadge != nil)
 
+        let agyTop = st.topProvider == "Antigravity"
+
         let img = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { r in
             let center = NSPoint(x: r.midX, y: r.midY)
             if showC && showA {
-                let agyTop = st.topProvider == "Antigravity"
                 let outerPct = agyTop ? aPct : cPct
                 let innerPct = agyTop ? cPct : aPct
                 let outerErr = agyTop ? (self.agyState.errorMessage != nil) : (self.claudeState.errorMessage != nil)
