@@ -56,6 +56,7 @@ namespace ClaudeUsageIsland
         public bool ShowClaude = true;
         public bool? ShowAntigravity = null;
         public string TopProvider = "Claude";  // Claude | Antigravity
+        public const int MinRefreshSeconds = 15;
         public int Opacity = 95;
         public int RefreshSeconds = 300;
         public bool ClickThrough = false;
@@ -109,7 +110,7 @@ namespace ClaudeUsageIsland
                         case "ShowAntigravity": if (bool.TryParse(v, out b)) s.ShowAntigravity = b; break;
                         case "TopProvider": s.TopProvider = (v == "Antigravity") ? "Antigravity" : "Claude"; break;
                         case "Opacity": if (int.TryParse(v, out n)) s.Opacity = Math.Max(20, Math.Min(100, n)); break;
-                        case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(120, n); break;
+                        case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(MinRefreshSeconds, n); break;
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
                         case "ExpandOnHover": if (bool.TryParse(v, out b)) s.ExpandOnHover = b; break;
                         case "CountdownLabels": if (bool.TryParse(v, out b)) s.CountdownLabels = b; break;
@@ -395,7 +396,7 @@ namespace ClaudeUsageIsland
     static class UsageStateMachine
     {
         const int AuthSafetyPollSeconds = 300;
-        const int ManualDebounceSeconds = 30;
+        const int ManualDebounceSeconds = 10;
         static readonly Random Rng = new Random();
 
         static void BeginFetch(UsageState s, StateEffects fx, DateTime nowUtc, string localOnlyFp, bool skipExpiryCheck, bool countAsRequest)
@@ -419,7 +420,7 @@ namespace ClaudeUsageIsland
         static double NextTransientBackoffSeconds(int failures, int refreshSeconds)
         {
             int shift = Math.Min(Math.Max(0, failures - 1), 4);
-            double baseSec = Math.Min(Math.Max(refreshSeconds, 120) * (double)(1 << shift), 1800.0);
+            double baseSec = Math.Min(Math.Max(refreshSeconds, 30) * (double)(1 << shift), 1800.0);
             double jitter = 0.85 + Rng.NextDouble() * 0.30;
             return Math.Max(30.0, baseSec * jitter);
         }
@@ -518,7 +519,7 @@ namespace ClaudeUsageIsland
         {
             StateEffects fx = new StateEffects();
             if (s.ShuttingDown) return fx;
-            int sec = Math.Max(120, newRefreshSeconds);
+            int sec = Math.Max(Settings.MinRefreshSeconds, newRefreshSeconds);
             if (s.Phase == UsagePhase.Healthy && !s.IsFetching)
             {
                 DateTime anchor = s.LastSuccessUtc.HasValue ? s.LastSuccessUtc.Value : nowUtc;
@@ -560,7 +561,7 @@ namespace ClaudeUsageIsland
                 fx.RenderUi = true;
                 return fx;
             }
-            int sec = Math.Max(120, refreshSeconds);
+            int sec = Math.Max(Settings.MinRefreshSeconds, refreshSeconds);
             if (!s.LastSuccessUtc.HasValue || (nowUtc - s.LastSuccessUtc.Value).TotalSeconds >= sec)
             {
                 BeginFetch(s, fx, nowUtc, null, false, true);
@@ -618,7 +619,7 @@ namespace ClaudeUsageIsland
                 s.LastSuccessUtc = nowUtc;
                 s.LastCredFingerprint = outcome.CredFingerprint;
                 s.LastCredMtimeUtc = outcome.CredMtimeUtc;
-                DateTime next = nowUtc.AddSeconds(Math.Max(120, refreshSeconds));
+                DateTime next = nowUtc.AddSeconds(Math.Max(Settings.MinRefreshSeconds, refreshSeconds));
                 s.NextFetchUtc = next;
                 fx.SchedulePollAtUtc = next;
                 fx.RenderUi = true;
@@ -2972,6 +2973,7 @@ namespace ClaudeUsageIsland
             ToolStripMenuItem show = new ToolStripMenuItem("Show");
             show.DropDownItems.Add(Item("Claude", showC, delegate { ToggleProvider(ProviderId.Claude, !showC); }));
             show.DropDownItems.Add(Item("Antigravity (agy)", showA, delegate { ToggleProvider(ProviderId.Antigravity, !showA); }));
+            show.DropDownItems.Add(Item("Antigravity other providers (Claude / GPT)", settings.ShowAgyModels, delegate { settings.ShowAgyModels = !settings.ShowAgyModels; Changed(); }));
             ToolStripMenuItem topRow = new ToolStripMenuItem("Top row");
             topRow.DropDownItems.Add(Item("Claude", settings.TopProvider != "Antigravity", delegate { settings.TopProvider = "Claude"; Changed(); }));
             topRow.DropDownItems.Add(Item("Antigravity (agy)", settings.TopProvider == "Antigravity", delegate { settings.TopProvider = "Antigravity"; Changed(); }));
@@ -2979,8 +2981,7 @@ namespace ClaudeUsageIsland
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Session limit (5h)", settings.ShowSession, delegate { settings.ShowSession = !settings.ShowSession; Changed(); }));
             show.DropDownItems.Add(Item("Weekly limit (7d)", settings.ShowWeekly, delegate { settings.ShowWeekly = !settings.ShowWeekly; Changed(); }));
-            show.DropDownItems.Add(Item("Model-specific weekly limits (when reported)", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
-            show.DropDownItems.Add(Item("Antigravity extra model limits", settings.ShowAgyModels, delegate { settings.ShowAgyModels = !settings.ShowAgyModels; Changed(); }));
+            show.DropDownItems.Add(Item("Claude model-specific weekly limits", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Countdown labels (time until reset)", settings.CountdownLabels, delegate { settings.CountdownLabels = !settings.CountdownLabels; Changed(); }));
             show.DropDownItems.Add(Item("Hide when limits reached", settings.HideWhenLimitReached, delegate { settings.HideWhenLimitReached = !settings.HideWhenLimitReached; Changed(); }));
@@ -3037,10 +3038,11 @@ namespace ClaudeUsageIsland
             menu.Items.Add(op);
 
             ToolStripMenuItem every = new ToolStripMenuItem("Refresh every");
-            foreach (int sec in new[] { 120, 300, 600, 900 })
+            foreach (int sec in new[] { 15, 30, 60, 120, 300, 600, 900 })
             {
                 int v = sec;
-                every.DropDownItems.Add(Item((sec / 60) + " min", settings.RefreshSeconds == sec, delegate
+                string label = sec < 60 ? (sec + " sec") : ((sec / 60) + " min");
+                every.DropDownItems.Add(Item(label, settings.RefreshSeconds == sec, delegate
                 {
                     settings.RefreshSeconds = v;
                     settings.Save();

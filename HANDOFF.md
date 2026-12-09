@@ -21,7 +21,7 @@
 
 ## Key decisions (and why)
 - **Never refresh or write the token** (user rule). Refreshing rotates the refresh token and could log out Claude Code/OpenCode. So the expired-login state is unavoidable. We show cached numbers quietly and recover instantly via the credentials file watcher.
-- **429 handling:** the endpoint is rate-limited per login, shared with Claude Code and other tools, and retrying inside the block extends it. We honor `Retry-After`, else back off 5→10→20→40→60 min. Manual refresh is blocked while limited and debounced to 30 s. The minimum poll is 2 min, default 5.
+- **429 handling:** the endpoint is rate-limited per login, shared with Claude Code and other tools, and retrying inside the block extends it. We honor `Retry-After`, else back off 5→10→20→40→60 min. Manual refresh is blocked while limited and debounced to 10 s. The minimum poll is 15 s, default 5 min.
 - **No dots on the pill** (user preference). Status shows as short amber text. Countdown labels replace `7d` with time remaining while keeping `5h` compact on both rows.
 - **Start at login is on by default** and persisted (`StartWithWindows` on Windows, `OpenAtLogin` on macOS) so startup stays registered unless turned off in the menu or settings.
 

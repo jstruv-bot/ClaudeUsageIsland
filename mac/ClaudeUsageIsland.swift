@@ -53,8 +53,9 @@ final class Settings {
         }
     }
     func effectiveShowAntigravity() -> Bool { showAntigravity ?? (AgyClient.resolveBinary() != nil) }
+    static let minRefreshSeconds = 15
     var opacity: Int { get { max(20, min(100, d.integer(forKey: "Opacity"))) } set { d.set(newValue, forKey: "Opacity") } }
-    var refreshSeconds: Int { get { max(120, d.integer(forKey: "RefreshSeconds")) } set { d.set(newValue, forKey: "RefreshSeconds") } }
+    var refreshSeconds: Int { get { max(Settings.minRefreshSeconds, d.integer(forKey: "RefreshSeconds")) } set { d.set(newValue, forKey: "RefreshSeconds") } }
     var clickThrough: Bool { get { d.bool(forKey: "ClickThrough") } set { d.set(newValue, forKey: "ClickThrough") } }
     var expandOnHover: Bool { get { d.bool(forKey: "ExpandOnHover") } set { d.set(newValue, forKey: "ExpandOnHover") } }
     var locked: Bool { get { d.bool(forKey: "Locked") } set { d.set(newValue, forKey: "Locked") } }
@@ -250,7 +251,7 @@ struct StateEffects {
 
 enum UsageStateMachine {
     static let authSafetyPollSeconds: TimeInterval = 300
-    static let manualDebounceSeconds: TimeInterval = 30
+    static let manualDebounceSeconds: TimeInterval = 10
 
     private static func beginFetch(_ s: inout UsageState, _ fx: inout StateEffects, nowUtc: Date, localOnlyFp: String?, skipExpiryCheck: Bool, countAsRequest: Bool) {
         if s.inFlightGeneration != 0 {
@@ -270,7 +271,7 @@ enum UsageStateMachine {
 
     private static func nextTransientBackoffSeconds(failures: Int, refreshSeconds: Int) -> TimeInterval {
         let shift = min(max(0, failures - 1), 4)
-        let baseSec = min(Double(max(refreshSeconds, 120) * (1 << shift)), 1800.0)
+        let baseSec = min(Double(max(refreshSeconds, 30) * (1 << shift)), 1800.0)
         let jitter = Double.random(in: 0.85...1.15)
         return max(30.0, baseSec * jitter)
     }
@@ -358,7 +359,7 @@ enum UsageStateMachine {
     static func onRefreshIntervalChanged(_ s: inout UsageState, nowUtc: Date, newRefreshSeconds: Int) -> StateEffects {
         var fx = StateEffects()
         if s.shuttingDown { return fx }
-        let sec = max(120, newRefreshSeconds)
+        let sec = max(Settings.minRefreshSeconds, newRefreshSeconds)
         if s.phase == .healthy && !s.isFetching {
             let anchor = s.lastSuccessUtc ?? nowUtc
             let target = anchor.addingTimeInterval(TimeInterval(sec))
@@ -392,7 +393,7 @@ enum UsageStateMachine {
             fx.renderUi = true
             return fx
         }
-        let sec = TimeInterval(max(120, refreshSeconds))
+        let sec = TimeInterval(max(Settings.minRefreshSeconds, refreshSeconds))
         if let lastOk = s.lastSuccessUtc, nowUtc.timeIntervalSince(lastOk) < sec {
             let target = lastOk.addingTimeInterval(sec)
             s.nextFetchUtc = target
@@ -442,7 +443,7 @@ enum UsageStateMachine {
             s.lastSuccessUtc = nowUtc
             s.lastCredFingerprint = outcome.credFingerprint
             s.lastCredMtimeUtc = outcome.credMtimeUtc
-            let next = nowUtc.addingTimeInterval(TimeInterval(max(120, refreshSeconds)))
+            let next = nowUtc.addingTimeInterval(TimeInterval(max(Settings.minRefreshSeconds, refreshSeconds)))
             s.nextFetchUtc = next
             fx.schedulePollAtUtc = next
             fx.renderUi = true
@@ -2355,6 +2356,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(submenu("Show", [
             ActionItem("Claude", checked: showC) { [unowned self] in self.toggleProvider(.claude, enable: !showC) },
             ActionItem("Antigravity (agy)", checked: showA) { [unowned self] in self.toggleProvider(.antigravity, enable: !showA) },
+            ActionItem("Antigravity other providers (Claude / GPT)", checked: st.showAgyModels) { [unowned self] in self.st.showAgyModels.toggle(); self.changed() },
             submenu("Top row", [
                 ActionItem("Claude", checked: st.topProvider != "Antigravity") { [unowned self] in self.st.topProvider = "Claude"; self.changed() },
                 ActionItem("Antigravity (agy)", checked: st.topProvider == "Antigravity") { [unowned self] in self.st.topProvider = "Antigravity"; self.changed() },
@@ -2362,8 +2364,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .separator(),
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
-            ActionItem("Model-specific weekly limits (when reported)", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
-            ActionItem("Antigravity extra model limits", checked: st.showAgyModels) { [unowned self] in self.st.showAgyModels.toggle(); self.changed() },
+            ActionItem("Claude model-specific weekly limits", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
             .separator(),
             ActionItem("Countdown labels (time until reset)", checked: st.countdownLabels) { [unowned self] in self.st.countdownLabels.toggle(); self.changed() },
             ActionItem("Hide when limits reached", checked: st.hideWhenLimitReached) { [unowned self] in self.st.hideWhenLimitReached.toggle(); self.changed() },
@@ -2391,8 +2392,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("\(v)%", checked: st.opacity == v) { [unowned self] in self.st.opacity = v; self.changed() }
         }))
 
-        menu.addItem(submenu("Refresh every", [120, 300, 600, 900].map { v in
-            ActionItem("\(v / 60) min", checked: st.refreshSeconds == v) { [unowned self] in
+        menu.addItem(submenu("Refresh every", [15, 30, 60, 120, 300, 600, 900].map { v in
+            let label = v < 60 ? "\(v) sec" : "\(v / 60) min"
+            return ActionItem(label, checked: st.refreshSeconds == v) { [unowned self] in
                 self.st.refreshSeconds = v
                 let now = Date()
                 if self.providerEnabled(.claude) {
