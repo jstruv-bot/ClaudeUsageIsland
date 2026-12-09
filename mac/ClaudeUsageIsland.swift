@@ -14,7 +14,7 @@ final class Settings {
     init() {
         d.register(defaults: [
             "Style": "Island",
-            "ShowSession": true, "ShowWeekly": true, "ShowModels": true,
+            "ShowSession": true, "ShowWeekly": true, "ShowModels": true, "ShowAgyModels": false,
             "ShowClaude": true,
             "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
@@ -39,6 +39,7 @@ final class Settings {
     var showSession: Bool { get { d.bool(forKey: "ShowSession") } set { d.set(newValue, forKey: "ShowSession") } }
     var showWeekly: Bool { get { d.bool(forKey: "ShowWeekly") } set { d.set(newValue, forKey: "ShowWeekly") } }
     var showModels: Bool { get { d.bool(forKey: "ShowModels") } set { d.set(newValue, forKey: "ShowModels") } }
+    var showAgyModels: Bool { get { d.bool(forKey: "ShowAgyModels") } set { d.set(newValue, forKey: "ShowAgyModels") } }
     var showClaude: Bool { get { d.bool(forKey: "ShowClaude") } set { d.set(newValue, forKey: "ShowClaude") } }
     var showAntigravity: Bool? {
         get { d.object(forKey: "ShowAntigravity") as? Bool }
@@ -1284,6 +1285,8 @@ final class IslandView: NSView {
     weak var controller: AppController?
     var ops: [() -> Void] = []
     var bands: [RowBand] = []
+    var splitRows: Bool = false
+    var rowScale: CGFloat = 1
     var radius: CGFloat = 15
 
     override var isFlipped: Bool { true }
@@ -1292,6 +1295,19 @@ final class IslandView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.set()
         bounds.fill(using: .copy)
+        if splitRows {
+            for band in bands {
+                let r = band.rect.insetBy(dx: 0.5, dy: 0.5)
+                let rad = min(r.height / 2, 15 * rowScale)
+                let p = NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad)
+                bgColor.setFill()
+                p.fill()
+                band.tint.setFill()
+                p.fill()
+            }
+            for op in ops { op() }
+            return
+        }
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
         bgColor.setFill()
@@ -1616,7 +1632,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch w.key {
             case "five_hour": return st.showSession
             case "seven_day": return st.showWeekly
-            default: return st.showModels
+            default: return stState.profile.id == .antigravity ? st.showAgyModels : st.showModels
             }
         }
     }
@@ -1666,7 +1682,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rows.contains { !visibleWindows($0).isEmpty }
     }
 
-    func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], [() -> Void]) {
+    func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
         let s = scale
         let island = expanded || st.style == "Island"
         let fLabel = NSFont.systemFont(ofSize: 11 * s)
@@ -1686,13 +1702,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let padX: CGFloat = (island ? 12 : 10) * s
         let iconSize: CGFloat = (island ? 14 : 13) * s
         let iconGap: CGFloat = 7 * s
+        let singleH: CGFloat = (island ? 30 : 26) * s
         var ops: [() -> Void] = []
         var bands: [RowBand] = []
         var maxRowWidth: CGFloat = 0
         var totalH: CGFloat = 0
+        var splitRows = false
 
         if rows.isEmpty {
-            let rh: CGFloat = (island ? 30 : 26) * s
+            let rh = singleH
             let msg = "Nothing selected"
             ops.append(text(msg, fLabel, textColor, padX, rh / 2))
             maxRowWidth = padX + width(msg, fLabel) + padX
@@ -1755,7 +1773,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
+            var rowWidths = [CGFloat](repeating: 0, count: rows.count)
+            var minRowW = CGFloat.greatestFiniteMagnitude
             for (ri, rowState) in rows.enumerated() {
+                let wins = rowWins[ri]
+                var rw = padX + iconSize + iconGap
+                if wins.isEmpty {
+                    let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
+                    rw += width(msg, fLabel)
+                } else {
+                    for i in 0..<wins.count {
+                        rw += colItemW[i]
+                        if i < wins.count - 1 { rw += gap }
+                    }
+                    let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
+                    let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                    if stale, let note = rowState.errorBadge {
+                        rw += gap + width(note, fLabel)
+                    }
+                }
+                rw += padX
+                rowWidths[ri] = max(rw, singleH)
+                minRowW = min(minRowW, rowWidths[ri])
+                maxRowWidth = max(maxRowWidth, rowWidths[ri])
+            }
+
+            splitRows = rows.count > 1 && (maxRowWidth - minRowW) > 1.5
+            let rowGap: CGFloat = splitRows ? 3 * s : 0
+            let totalW = ceil(max(maxRowWidth, singleH))
+            let hAlign = splitRows ? horizontalAnchorAlign() : -1
+
+            for (ri, rowState) in rows.enumerated() {
+                if ri > 0 && splitRows { totalH += rowGap }
                 let wins = rowWins[ri]
                 let rowExpanded = expanded && !wins.isEmpty
                 let rowTop = totalH
@@ -1769,10 +1818,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let alpha: CGFloat = quiet ? 115 / 255 : 1
                 let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
 
-                let isAgy = rowState.profile.id == .antigravity
-                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: 0, height: rh), tint: isAgy ? agyTint : claudeTint))
+                let bandW = splitRows ? ceil(rowWidths[ri]) : totalW
+                let bandX: CGFloat
+                if splitRows {
+                    if hAlign > 0 { bandX = totalW - bandW }
+                    else if hAlign == 0 { bandX = (totalW - bandW) / 2 }
+                    else { bandX = 0 }
+                } else {
+                    bandX = 0
+                }
 
-                var x = padX
+                let isAgy = rowState.profile.id == .antigravity
+                bands.append(RowBand(rect: NSRect(x: bandX, y: rowTop, width: bandW, height: rh), tint: isAgy ? agyTint : claudeTint))
+
+                var x = bandX + padX
                 let icx = x + iconSize / 2
                 let icy = cy1
                 let iconAlpha = alpha
@@ -1848,16 +1907,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         x = nx + width(note, fLabel)
                     }
                 }
-                x += padX
-                maxRowWidth = max(maxRowWidth, x)
                 totalH += rh
             }
         }
 
-        let singleH: CGFloat = (island ? 30 : 26) * s
         let finalSize = NSSize(width: ceil(max(maxRowWidth, singleH)), height: ceil(totalH))
-        let sizedBands = bands.map { RowBand(rect: NSRect(x: 0, y: $0.rect.minY, width: finalSize.width, height: $0.rect.height), tint: $0.tint) }
-        return (finalSize, sizedBands, ops)
+        return (finalSize, bands, splitRows, ops)
     }
 
     private func isReset(_ w: UsageWindow, _ nowUtc: Date) -> Bool {
@@ -1906,8 +1961,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let expanded = hovered && st.expandOnHover && anyRowHasWindows(rows)
-        let (size, bands, ops) = layout(rows: rows, expanded: expanded)
+        let (size, bands, splitRows, ops) = layout(rows: rows, expanded: expanded)
         view.bands = bands
+        view.splitRows = splitRows
+        view.rowScale = scale
         view.ops = ops
         view.radius = min(size.height / 2, (bands.count > 1 ? 11 : 15) * scale)
         let origin = placement(size)
@@ -1962,6 +2019,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func placement(_ size: NSSize) -> NSPoint {
         let a = anchorPoint()
         return rectAt(a, size, screen(for: a).visibleFrame).origin
+    }
+
+    func horizontalAnchorAlign() -> Int {
+        let a = anchorPoint()
+        let vf = screen(for: a).visibleFrame
+        if a.x < vf.minX + vf.width / 3 { return -1 }
+        if a.x > vf.minX + vf.width * 2 / 3 { return 1 }
+        return 0
     }
 
     // MARK: input
@@ -2224,6 +2289,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
             ActionItem("Model-specific weekly limits (when reported)", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
+            ActionItem("Antigravity extra model limits", checked: st.showAgyModels) { [unowned self] in self.st.showAgyModels.toggle(); self.changed() },
             .separator(),
             ActionItem("Countdown labels (time until reset)", checked: st.countdownLabels) { [unowned self] in self.st.countdownLabels.toggle(); self.changed() },
             ActionItem("Hide when limits reached", checked: st.hideWhenLimitReached) { [unowned self] in self.st.hideWhenLimitReached.toggle(); self.changed() },

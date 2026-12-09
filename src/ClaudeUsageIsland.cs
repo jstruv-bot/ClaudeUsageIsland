@@ -52,7 +52,7 @@ namespace ClaudeUsageIsland
         public bool Locked = false;
         public string Style = "Island";        // Island | Number
         public int SizePercent = 100;          // 50..200 (%)
-        public bool ShowSession = true, ShowWeekly = true, ShowModels = true;
+        public bool ShowSession = true, ShowWeekly = true, ShowModels = true, ShowAgyModels = false;
         public bool ShowClaude = true;
         public bool? ShowAntigravity = null;
         public int Opacity = 95;
@@ -103,6 +103,7 @@ namespace ClaudeUsageIsland
                         case "ShowSession": if (bool.TryParse(v, out b)) s.ShowSession = b; break;
                         case "ShowWeekly": if (bool.TryParse(v, out b)) s.ShowWeekly = b; break;
                         case "ShowModels": if (bool.TryParse(v, out b)) s.ShowModels = b; break;
+                        case "ShowAgyModels": if (bool.TryParse(v, out b)) s.ShowAgyModels = b; break;
                         case "ShowClaude": if (bool.TryParse(v, out b)) s.ShowClaude = b; break;
                         case "ShowAntigravity": if (bool.TryParse(v, out b)) s.ShowAntigravity = b; break;
                         case "Opacity": if (int.TryParse(v, out n)) s.Opacity = Math.Max(20, Math.Min(100, n)); break;
@@ -137,6 +138,7 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("ShowSession=" + ShowSession);
                 sb.AppendLine("ShowWeekly=" + ShowWeekly);
                 sb.AppendLine("ShowModels=" + ShowModels);
+                sb.AppendLine("ShowAgyModels=" + ShowAgyModels);
                 sb.AppendLine("ShowClaude=" + ShowClaude);
                 if (ShowAntigravity.HasValue) sb.AppendLine("ShowAntigravity=" + ShowAntigravity.Value);
                 sb.AppendLine("Opacity=" + Opacity);
@@ -1821,7 +1823,17 @@ namespace ClaudeUsageIsland
             {
                 if (w.Key == "five_hour" && settings.ShowSession) list.Add(w);
                 else if (w.Key == "seven_day" && settings.ShowWeekly) list.Add(w);
-                else if (w.Key != "five_hour" && w.Key != "seven_day" && settings.ShowModels) list.Add(w);
+                else if (w.Key != "five_hour" && w.Key != "seven_day")
+                {
+                    if (st.Profile.Id == ProviderId.Antigravity)
+                    {
+                        if (settings.ShowAgyModels) list.Add(w);
+                    }
+                    else if (settings.ShowModels)
+                    {
+                        list.Add(w);
+                    }
+                }
             }
             return list;
         }
@@ -1903,7 +1915,7 @@ namespace ClaudeUsageIsland
 
         class RowBand
         {
-            public float Top, Height;
+            public float Left, Top, Width, Height;
             public Color Tint;
         }
 
@@ -2020,12 +2032,14 @@ namespace ClaudeUsageIsland
 
                 List<Action<Graphics>> ops = new List<Action<Graphics>>();
                 List<RowBand> bands = new List<RowBand>();
+                float singleH = (island ? 30f : 26f) * s;
                 float maxRowWidth = 0f;
                 float totalH = 0f;
+                bool splitRows = false;
 
                 if (rows.Count == 0)
                 {
-                    float rh = (island ? 30f : 26f) * s;
+                    float rh = singleH;
                     string msg = "Nothing selected";
                     float tw = g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
                     float tx = padX;
@@ -2103,8 +2117,44 @@ namespace ClaudeUsageIsland
                             colItemW[i] = (colHasCd[i] ? colLabelW[i] + 5f * s : 0f) + colPctW[i];
                     }
 
+                    float[] rowWidths = new float[rows.Count];
+                    float minRowW = float.MaxValue;
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
+                        UsageState st = rows[ri];
+                        List<UsageWindow> wins = rowWins[ri];
+                        float rw = padX + iconSize + iconGap;
+                        if (wins.Count == 0)
+                        {
+                            string msg = st.ErrorMessage ?? (st.Snapshot == null ? st.Profile.LoadingMessage : "Nothing selected");
+                            rw += g.MeasureString(msg, fLabel, PointF.Empty, sf).Width;
+                        }
+                        else
+                        {
+                            for (int i = 0; i < wins.Count; i++)
+                            {
+                                rw += colItemW[i];
+                                if (i < wins.Count - 1) rw += gap;
+                            }
+                            bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
+                            bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
+                            if (stale)
+                                rw += gap + g.MeasureString(st.ErrorBadge, fLabel, PointF.Empty, sf).Width;
+                        }
+                        rw += padX;
+                        rowWidths[ri] = Math.Max(rw, singleH);
+                        if (rowWidths[ri] < minRowW) minRowW = rowWidths[ri];
+                        if (rowWidths[ri] > maxRowWidth) maxRowWidth = rowWidths[ri];
+                    }
+
+                    splitRows = rows.Count > 1 && (maxRowWidth - minRowW) > 1.5f;
+                    float rowGap = splitRows ? 3f * s : 0f;
+                    int totalW = Math.Max(R(maxRowWidth), R(singleH));
+                    int hAlign = splitRows ? HorizontalAnchorAlign() : -1;
+
+                    for (int ri = 0; ri < rows.Count; ri++)
+                    {
+                        if (ri > 0 && splitRows) totalH += rowGap;
                         UsageState st = rows[ri];
                         List<UsageWindow> wins = rowWins[ri];
                         bool rowExpanded = expanded && wins.Count > 0;
@@ -2119,13 +2169,23 @@ namespace ClaudeUsageIsland
                         int alpha = quiet ? 115 : 255;
                         Color dim = Color.FromArgb(alpha, DimColor), track = Color.FromArgb(alpha, TrackColor);
 
+                        float bandW = splitRows ? (float)R(rowWidths[ri]) : (float)totalW;
+                        float bandX = 0f;
+                        if (splitRows)
+                        {
+                            if (hAlign > 0) bandX = totalW - bandW;
+                            else if (hAlign == 0) bandX = (totalW - bandW) / 2f;
+                        }
+
                         RowBand band = new RowBand();
+                        band.Left = bandX;
                         band.Top = rowTop;
+                        band.Width = bandW;
                         band.Height = rh;
                         band.Tint = st.Profile.Id == ProviderId.Antigravity ? AgyTint : ClaudeTint;
                         bands.Add(band);
 
-                        float x = padX;
+                        float x = bandX + padX;
                         float icx = x + iconSize / 2f;
                         float icy = cy1;
                         int iconAlpha = alpha;
@@ -2223,40 +2283,55 @@ namespace ClaudeUsageIsland
                             }
                         }
 
-                        x += padX;
-                        if (x > maxRowWidth) maxRowWidth = x;
                         totalH += rh;
                     }
                 }
 
-                float singleH = (island ? 30f : 26f) * s;
                 int W = Math.Max(R(maxRowWidth), R(singleH));
                 int H = R(totalH);
                 if (draw)
                 {
                     g.Clear(Color.Transparent);
-                    RectangleF rr = new RectangleF(0.5f, 0.5f, W - 1f, H - 1f);
-                    float radius = Math.Min(H / 2f, (bands.Count > 1 ? 11f : 15f) * s);
-                    using (GraphicsPath p = Rounded(rr, radius))
+                    if (splitRows)
                     {
-                        using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
-                        GraphicsState saved = g.Save();
-                        g.SetClip(p, CombineMode.Intersect);
                         for (int bi = 0; bi < bands.Count; bi++)
                         {
                             RowBand band = bands[bi];
-                            using (SolidBrush tb = new SolidBrush(band.Tint))
-                                g.FillRectangle(tb, 0f, band.Top, W, band.Height);
+                            RectangleF br = new RectangleF(band.Left + 0.5f, band.Top + 0.5f, band.Width - 1f, band.Height - 1f);
+                            float bradius = Math.Min(br.Height / 2f, 15f * s);
+                            using (GraphicsPath bp = Rounded(br, bradius))
+                            {
+                                using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, bp);
+                                using (SolidBrush tb = new SolidBrush(band.Tint)) g.FillPath(tb, bp);
+                            }
                         }
-                        if (bands.Count > 1)
-                        {
-                            float splitY = (float)Math.Round(bands[0].Top + bands[0].Height) + 0.5f;
-                            using (Pen divPen = new Pen(DividerColor, 1f))
-                                g.DrawLine(divPen, 0.5f, splitY, W - 0.5f, splitY);
-                        }
-                        g.Restore(saved);
-
                         foreach (Action<Graphics> op in ops) op(g);
+                    }
+                    else
+                    {
+                        RectangleF rr = new RectangleF(0.5f, 0.5f, W - 1f, H - 1f);
+                        float radius = Math.Min(H / 2f, (bands.Count > 1 ? 11f : 15f) * s);
+                        using (GraphicsPath p = Rounded(rr, radius))
+                        {
+                            using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
+                            GraphicsState saved = g.Save();
+                            g.SetClip(p, CombineMode.Intersect);
+                            for (int bi = 0; bi < bands.Count; bi++)
+                            {
+                                RowBand band = bands[bi];
+                                using (SolidBrush tb = new SolidBrush(band.Tint))
+                                    g.FillRectangle(tb, 0f, band.Top, W, band.Height);
+                            }
+                            if (bands.Count > 1)
+                            {
+                                float splitY = (float)Math.Round(bands[0].Top + bands[0].Height) + 0.5f;
+                                using (Pen divPen = new Pen(DividerColor, 1f))
+                                    g.DrawLine(divPen, 0.5f, splitY, W - 0.5f, splitY);
+                            }
+                            g.Restore(saved);
+
+                            foreach (Action<Graphics> op in ops) op(g);
+                        }
                     }
                 }
                 return new Size(W, H);
@@ -2399,6 +2474,15 @@ namespace ClaudeUsageIsland
         {
             Point a = AnchorPoint();
             return RectAt(a, actual, Screen.FromPoint(a).WorkingArea).Location;
+        }
+
+        int HorizontalAnchorAlign()
+        {
+            Point a = AnchorPoint();
+            Rectangle wa = Screen.FromPoint(a).WorkingArea;
+            if (a.X < wa.Left + wa.Width / 3) return -1;
+            if (a.X > wa.Left + wa.Width * 2 / 3) return 1;
+            return 0;
         }
 
         // Form.Bounds isn't updated when UpdateLayeredWindow moves or resizes the window, so ask Windows.
@@ -2735,6 +2819,7 @@ namespace ClaudeUsageIsland
             show.DropDownItems.Add(Item("Session limit (5h)", settings.ShowSession, delegate { settings.ShowSession = !settings.ShowSession; Changed(); }));
             show.DropDownItems.Add(Item("Weekly limit (7d)", settings.ShowWeekly, delegate { settings.ShowWeekly = !settings.ShowWeekly; Changed(); }));
             show.DropDownItems.Add(Item("Model-specific weekly limits (when reported)", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
+            show.DropDownItems.Add(Item("Antigravity extra model limits", settings.ShowAgyModels, delegate { settings.ShowAgyModels = !settings.ShowAgyModels; Changed(); }));
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Countdown labels (time until reset)", settings.CountdownLabels, delegate { settings.CountdownLabels = !settings.CountdownLabels; Changed(); }));
             show.DropDownItems.Add(Item("Hide when limits reached", settings.HideWhenLimitReached, delegate { settings.HideWhenLimitReached = !settings.HideWhenLimitReached; Changed(); }));
