@@ -72,6 +72,19 @@ jobs:
           pkill -x ClaudeUsageIsland || true
           defaults delete io.github.jstruv-bot.ClaudeUsageIsland ShowAgyModels || true
           defaults delete io.github.jstruv-bot.ClaudeUsageIsland TopProvider || true
+          defaults write io.github.jstruv-bot.ClaudeUsageIsland ShowClaude -bool false
+          defaults write io.github.jstruv-bot.ClaudeUsageIsland ShowAntigravity -bool false
+          defaults write io.github.jstruv-bot.ClaudeUsageIsland ShowSystem -bool true
+          defaults write io.github.jstruv-bot.ClaudeUsageIsland TopProvider -string System
+          mac/dist/ClaudeUsageIsland.app/Contents/MacOS/ClaudeUsageIsland &
+          sleep 6
+          screencapture -x system-only.png || true
+          pgrep -x ClaudeUsageIsland
+          pkill -x ClaudeUsageIsland || true
+          defaults delete io.github.jstruv-bot.ClaudeUsageIsland ShowClaude || true
+          defaults delete io.github.jstruv-bot.ClaudeUsageIsland ShowAntigravity || true
+          defaults delete io.github.jstruv-bot.ClaudeUsageIsland ShowSystem || true
+          defaults delete io.github.jstruv-bot.ClaudeUsageIsland TopProvider || true
       - name: Expired-login test (cached numbers shown dimmed, no badge)
         run: |
           python3 -c "import json,os,time; json.dump({'claudeAiOauth':{'accessToken':'ci-expired','expiresAt':int((time.time()-3600)*1000)}}, open(os.path.expanduser('~/.claude/.credentials.json'),'w'))"
@@ -91,6 +104,7 @@ jobs:
             recovered.png
             dual-row.png
             dual-row-split.png
+            system-only.png
             expired-cached.png
           if-no-files-found: ignore
       - name: Attach to release

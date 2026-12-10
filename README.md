@@ -1,12 +1,13 @@
 # Claude Usage Island
 
-A tiny always-on-top overlay for **Windows and macOS** that shows your Claude and Google Antigravity (`agy`) usage limits as a small pill you can place anywhere on screen.
+A tiny always-on-top overlay for **Windows and macOS** that shows your Claude usage limits, Google Antigravity (`agy`) usage limits, and live System CPU & RAM usage (with sparkline graphs) as a small pill you can place anywhere on screen.
 
 ![Claude Usage Island](docs/screenshot.png)
 
 - **Claude row** (orange tint): 5-hour session (`5h`) and 7-day weekly (`7d`, plus per-model weekly limits when reported)
 - **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): Gemini 5-hour (`5h`) and weekly (`7d`) usage converted to `% used` (optional other providers toggleable in **Show → Antigravity other providers (Claude / GPT)**)
-- Bars and numbers turn green → amber (50%+) → red (80%+)
+- **System row** (sky-blue tint): live **CPU** and **RAM** usage percentages with inline rolling sparkline area graphs (sampled every 2 s via native OS counters; hovering shows CPU avg/peak and RAM GB used/total)
+- Bars, graphs, and numbers turn green → amber (50%+) → red (80%+)
 
 ## Download
 
@@ -49,7 +50,7 @@ You need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed
 Menu options:
 - **Lock position**: stops the pill from being dragged
 - **Style**: Island (labels + bars) or Number only, and Expand on hover
-- **Show**: toggle **Claude** and **Antigravity (agy)** rows independently, **Antigravity other providers (Claude / GPT)** (off by default), choose which provider sits on top (**Top row**), choose which limit windows appear, **Countdown labels** (replace `7d` with time left until reset, e.g. `2d`, while keeping `5h` compact), and **Hide when limits reached** (hide any row whose shown limit reaches 100%, or hide the entire pill if all shown rows are at 100%, then bring them back once reset; the tray/menu bar icon stays visible)
+- **Show**: toggle **Claude**, **Antigravity (agy)**, and **System (CPU & RAM)** rows independently, **Antigravity other providers (Claude / GPT)** (off by default), choose which row sits on top (**Top row**), choose which limit windows and system metrics (**CPU usage**, **RAM usage**, **CPU & RAM graphs**) appear, **Countdown labels** (replace `7d` with time left until reset, e.g. `2d`, while keeping `5h` compact), and **Hide when limits reached** (hide any quota row whose shown limit reaches 100%, or hide the entire pill if all shown rows are at 100%, then bring them back once reset; the tray/menu bar icon stays visible)
 - **Size**: continuous scale slider from `50%` to `200%` (default `100%`, with a Reset button)
 - **Opacity**
 - **Refresh every**: 15 sec / 30 sec / 1 / 2 / 5 / 10 / 15 minutes (default 5 min)
@@ -77,6 +78,8 @@ It then calls the same usage endpoint Claude Code uses (`https://api.anthropic.c
 - **Unofficial:** that endpoint isn't a public, documented API and could change.
 
 For Antigravity, when `agy` is installed (`%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, or `PATH` on macOS), the app polls `agy usage --output-format json` (read-only) and converts `remaining_fraction` to `% used` (`(1 - remaining_fraction) * 100`).
+
+For System metrics, the app samples local OS kernel counters every 2 seconds (`GetSystemTimes` + `GlobalMemoryStatusEx` on Windows; Mach `host_statistics` + `host_statistics64` on macOS) with zero subprocesses or network calls, keeping a rolling 45-sample (~90 s) history for the inline CPU and RAM sparkline graphs.
 
 Settings are stored in `%APPDATA%\ClaudeUsageIsland\settings.ini` on Windows and in the app's preferences on Mac (`defaults read io.github.jstruv-bot.ClaudeUsageIsland`).
 

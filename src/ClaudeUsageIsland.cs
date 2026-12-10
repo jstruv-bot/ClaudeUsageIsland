@@ -55,7 +55,9 @@ namespace ClaudeUsageIsland
         public bool ShowSession = true, ShowWeekly = true, ShowModels = true, ShowAgyModels = false;
         public bool ShowClaude = true;
         public bool? ShowAntigravity = null;
-        public string TopProvider = "Claude";  // Claude | Antigravity
+        public bool ShowSystem = true;
+        public bool ShowCpu = true, ShowRam = true, ShowSystemGraphs = true;
+        public string TopProvider = "Claude";  // Claude | Antigravity | System
         public const int MinRefreshSeconds = 15;
         public int Opacity = 95;
         public int RefreshSeconds = 300;
@@ -108,7 +110,11 @@ namespace ClaudeUsageIsland
                         case "ShowAgyModels": if (bool.TryParse(v, out b)) s.ShowAgyModels = b; break;
                         case "ShowClaude": if (bool.TryParse(v, out b)) s.ShowClaude = b; break;
                         case "ShowAntigravity": if (bool.TryParse(v, out b)) s.ShowAntigravity = b; break;
-                        case "TopProvider": s.TopProvider = (v == "Antigravity") ? "Antigravity" : "Claude"; break;
+                        case "ShowSystem": if (bool.TryParse(v, out b)) s.ShowSystem = b; break;
+                        case "ShowCpu": if (bool.TryParse(v, out b)) s.ShowCpu = b; break;
+                        case "ShowRam": if (bool.TryParse(v, out b)) s.ShowRam = b; break;
+                        case "ShowSystemGraphs": if (bool.TryParse(v, out b)) s.ShowSystemGraphs = b; break;
+                        case "TopProvider": s.TopProvider = (v == "Antigravity" || v == "System") ? v : "Claude"; break;
                         case "Opacity": if (int.TryParse(v, out n)) s.Opacity = Math.Max(20, Math.Min(100, n)); break;
                         case "RefreshSeconds": if (int.TryParse(v, out n)) s.RefreshSeconds = Math.Max(MinRefreshSeconds, n); break;
                         case "ClickThrough": if (bool.TryParse(v, out b)) s.ClickThrough = b; break;
@@ -170,6 +176,10 @@ namespace ClaudeUsageIsland
                 sb.AppendLine("ShowAgyModels=" + ShowAgyModels);
                 sb.AppendLine("ShowClaude=" + ShowClaude);
                 if (ShowAntigravity.HasValue) sb.AppendLine("ShowAntigravity=" + ShowAntigravity.Value);
+                sb.AppendLine("ShowSystem=" + ShowSystem);
+                sb.AppendLine("ShowCpu=" + ShowCpu);
+                sb.AppendLine("ShowRam=" + ShowRam);
+                sb.AppendLine("ShowSystemGraphs=" + ShowSystemGraphs);
                 sb.AppendLine("TopProvider=" + TopProvider);
                 sb.AppendLine("Opacity=" + Opacity);
                 sb.AppendLine("RefreshSeconds=" + RefreshSeconds);
@@ -186,7 +196,7 @@ namespace ClaudeUsageIsland
     }
 
     // ------------------------------------------------------------------ usage API
-    enum ProviderId { Claude, Antigravity }
+    enum ProviderId { Claude, Antigravity, System }
 
     class ProviderProfile
     {
@@ -222,13 +232,19 @@ namespace ClaudeUsageIsland
             ProviderId.Antigravity, "Antigravity", false,
             "Antigravity usage...", "Sign in to Antigravity (agy)", "agy login expired",
             "agy CLI not found", "No agy");
+
+        public static readonly ProviderProfile System = new ProviderProfile(
+            ProviderId.System, "System", false,
+            "System metrics...", "", "",
+            null, null);
     }
 
     class UsageWindow
     {
-        public string Key, Short, Long;
+        public string Key, Short, Long, Detail;
         public double Percent;
         public DateTime? ResetsUtc;
+        public double[] History;
     }
 
     class UsageSnapshot
@@ -1387,6 +1403,170 @@ namespace ClaudeUsageIsland
         }
     }
 
+    // ------------------------------------------------------------------ system metrics
+    class SystemMetrics
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetSystemTimes(out FILETIME lpIdleTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        public const int HistoryCapacity = 45;
+
+        bool hasPrevCpu;
+        ulong prevIdle, prevKernel, prevUser;
+        double lastCpuPct;
+        readonly List<double> cpuSamples = new List<double>();
+        readonly List<double> ramSamples = new List<double>();
+        public double LastUsedRamGb;
+        public double LastTotalRamGb;
+
+        static ulong ToUInt64(FILETIME ft)
+        {
+            return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        }
+
+        static void PushSample(List<double> list, double value)
+        {
+            list.Add(value);
+            while (list.Count > HistoryCapacity) list.RemoveAt(0);
+        }
+
+        static double[] BuildPlotArray(List<double> samples, double fallback)
+        {
+            double[] arr = new double[HistoryCapacity];
+            if (samples.Count == 0)
+            {
+                for (int i = 0; i < HistoryCapacity; i++) arr[i] = fallback;
+                return arr;
+            }
+            int pad = HistoryCapacity - samples.Count;
+            double first = samples[0];
+            for (int i = 0; i < pad; i++) arr[i] = first;
+            for (int i = 0; i < samples.Count; i++) arr[pad + i] = samples[i];
+            return arr;
+        }
+
+        public void PrimeCpuBaseline()
+        {
+            FILETIME idle, kernel, user;
+            if (GetSystemTimes(out idle, out kernel, out user))
+            {
+                prevIdle = ToUInt64(idle);
+                prevKernel = ToUInt64(kernel);
+                prevUser = ToUInt64(user);
+                hasPrevCpu = true;
+            }
+        }
+
+        public void ResetCpuBaseline()
+        {
+            hasPrevCpu = false;
+        }
+
+        public UsageSnapshot Sample()
+        {
+            FILETIME idleFt, kernelFt, userFt;
+            if (GetSystemTimes(out idleFt, out kernelFt, out userFt))
+            {
+                ulong idle = ToUInt64(idleFt);
+                ulong kernel = ToUInt64(kernelFt);
+                ulong user = ToUInt64(userFt);
+                if (hasPrevCpu)
+                {
+                    ulong idleD = idle >= prevIdle ? (idle - prevIdle) : 0UL;
+                    ulong kernD = kernel >= prevKernel ? (kernel - prevKernel) : 0UL;
+                    ulong userD = user >= prevUser ? (user - prevUser) : 0UL;
+                    ulong totalD = kernD + userD;
+                    if (totalD > 0)
+                    {
+                        ulong busyD = totalD > idleD ? (totalD - idleD) : 0UL;
+                        lastCpuPct = Math.Max(0.0, Math.Min(100.0, (busyD * 100.0) / totalD));
+                        PushSample(cpuSamples, lastCpuPct);
+                    }
+                }
+                prevIdle = idle;
+                prevKernel = kernel;
+                prevUser = user;
+                hasPrevCpu = true;
+            }
+
+            double ramPct = 0.0;
+            MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
+            mem.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+            if (GlobalMemoryStatusEx(ref mem))
+            {
+                ulong totalB = mem.ullTotalPhys;
+                ulong availB = Math.Min(totalB, mem.ullAvailPhys);
+                ulong usedB = totalB - availB;
+                ramPct = totalB > 0 ? Math.Max(0.0, Math.Min(100.0, (usedB * 100.0) / totalB)) : 0.0;
+                LastUsedRamGb = usedB / 1073741824.0;
+                LastTotalRamGb = totalB / 1073741824.0;
+                PushSample(ramSamples, ramPct);
+            }
+
+            double avgCpu = lastCpuPct;
+            double peakCpu = lastCpuPct;
+            if (cpuSamples.Count > 0)
+            {
+                double sum = 0.0;
+                peakCpu = 0.0;
+                for (int i = 0; i < cpuSamples.Count; i++)
+                {
+                    double v = cpuSamples[i];
+                    sum += v;
+                    if (v > peakCpu) peakCpu = v;
+                }
+                avgCpu = sum / cpuSamples.Count;
+            }
+
+            string cpuDetail = "avg " + Math.Round(avgCpu).ToString(CultureInfo.InvariantCulture) + "% - peak " + Math.Round(peakCpu).ToString(CultureInfo.InvariantCulture) + "%";
+            string ramDetail = LastUsedRamGb.ToString("0.0", CultureInfo.InvariantCulture) + " / " + LastTotalRamGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+
+            UsageSnapshot snap = new UsageSnapshot();
+            snap.FetchedUtc = DateTime.UtcNow;
+
+            UsageWindow wCpu = new UsageWindow();
+            wCpu.Key = "sys_cpu";
+            wCpu.Short = "CPU";
+            wCpu.Long = "CPU";
+            wCpu.Percent = lastCpuPct;
+            wCpu.Detail = cpuDetail;
+            wCpu.History = BuildPlotArray(cpuSamples, lastCpuPct);
+            snap.Windows.Add(wCpu);
+
+            UsageWindow wRam = new UsageWindow();
+            wRam.Key = "sys_ram";
+            wRam.Short = "RAM";
+            wRam.Long = "RAM";
+            wRam.Percent = ramPct;
+            wRam.Detail = ramDetail;
+            wRam.History = BuildPlotArray(ramSamples, ramPct);
+            snap.Windows.Add(wRam);
+
+            return snap;
+        }
+    }
+
     // ------------------------------------------------------------------ overlay
     class IslandForm : Form
     {
@@ -1425,6 +1605,8 @@ namespace ClaudeUsageIsland
         static readonly Color ClaudeTint = Color.FromArgb(34, 217, 119, 87);
         static readonly Color AgyAccent = Color.FromArgb(255, 52, 199, 123);
         static readonly Color AgyTint = Color.FromArgb(30, 52, 168, 83);
+        static readonly Color SysAccent = Color.FromArgb(255, 56, 189, 248);
+        static readonly Color SysTint = Color.FromArgb(28, 56, 189, 248);
         static readonly Color Green = Color.FromArgb(74, 222, 128);
         static readonly Color Amber = Color.FromArgb(251, 191, 36);
         static readonly Color Red = Color.FromArgb(248, 113, 113);
@@ -1435,6 +1617,8 @@ namespace ClaudeUsageIsland
         Settings settings = Settings.Load();
         UsageState claudeState = new UsageState(ProviderProfile.Claude);
         UsageState agyState = new UsageState(ProviderProfile.Antigravity);
+        UsageState systemState = new UsageState(ProviderProfile.System);
+        SystemMetrics sysMetrics = new SystemMetrics();
         bool hovered, dragging, pendingRender, pillHidden;
         int hoverTicks;
         float dpi = 1f;
@@ -1449,6 +1633,7 @@ namespace ClaudeUsageIsland
 
         System.Windows.Forms.Timer claudePollTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer agyPollTimer = new System.Windows.Forms.Timer();
+        System.Windows.Forms.Timer sysTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer credDebounceTimer = new System.Windows.Forms.Timer();
@@ -1458,10 +1643,30 @@ namespace ClaudeUsageIsland
         ContextMenuStrip menu = new ContextMenuStrip();
         Icon trayIcon;
         IntPtr trayIconHandle = IntPtr.Zero;
+        string lastTrayVisualKey;
+        string lastTrayTip;
 
-        UsageState StateFor(ProviderId id) { return id == ProviderId.Antigravity ? agyState : claudeState; }
+        UsageState StateFor(ProviderId id)
+        {
+            if (id == ProviderId.Antigravity) return agyState;
+            if (id == ProviderId.System) return systemState;
+            return claudeState;
+        }
         System.Windows.Forms.Timer PollTimerFor(ProviderId id) { return id == ProviderId.Antigravity ? agyPollTimer : claudePollTimer; }
-        bool ProviderEnabled(ProviderId id) { return id == ProviderId.Antigravity ? settings.EffectiveShowAntigravity() : settings.ShowClaude; }
+        bool ProviderEnabled(ProviderId id)
+        {
+            if (id == ProviderId.Antigravity) return settings.EffectiveShowAntigravity();
+            if (id == ProviderId.System) return settings.ShowSystem;
+            return settings.ShowClaude;
+        }
+        ProviderId[] OrderedProviderIds()
+        {
+            if (settings.TopProvider == "Antigravity")
+                return new ProviderId[] { ProviderId.Antigravity, ProviderId.Claude, ProviderId.System };
+            if (settings.TopProvider == "System")
+                return new ProviderId[] { ProviderId.System, ProviderId.Claude, ProviderId.Antigravity };
+            return new ProviderId[] { ProviderId.Claude, ProviderId.Antigravity, ProviderId.System };
+        }
 
         public IslandForm()
         {
@@ -1478,6 +1683,9 @@ namespace ClaudeUsageIsland
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX / 96f;
             claudeState.Snapshot = SnapshotCache.Load(ProviderId.Claude);
             agyState.Snapshot = SnapshotCache.Load(ProviderId.Antigravity);
+            sysMetrics.PrimeCpuBaseline();
+            systemState.Snapshot = sysMetrics.Sample();
+            systemState.Phase = UsagePhase.Healthy;
 
             menu.Items.Add("Loading...");
             menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
@@ -1507,6 +1715,20 @@ namespace ClaudeUsageIsland
                 agyPollTimer.Stop();
                 if (ProviderEnabled(ProviderId.Antigravity))
                     ApplyEffects(ProviderId.Antigravity, UsageStateMachine.OnPollTimerFired(agyState, DateTime.UtcNow));
+            };
+            sysTimer.Interval = 2000;
+            sysTimer.Tick += delegate
+            {
+                if (claudeState.ShuttingDown || !ProviderEnabled(ProviderId.System))
+                {
+                    sysTimer.Stop();
+                    return;
+                }
+                if (sysTimer.Interval != 2000) sysTimer.Interval = 2000;
+                systemState.Snapshot = sysMetrics.Sample();
+                systemState.Phase = UsagePhase.Healthy;
+                Render();
+                UpdateTray();
             };
             uiTimer.Interval = 30000;
             uiTimer.Tick += delegate { ApplyEffects(ProviderId.Claude, UsageStateMachine.OnUiClockTick()); };
@@ -1560,6 +1782,12 @@ namespace ClaudeUsageIsland
                 ApplyEffects(ProviderId.Claude, UsageStateMachine.OnAppLaunched(claudeState, DateTime.UtcNow));
             if (ProviderEnabled(ProviderId.Antigravity))
                 ApplyEffects(ProviderId.Antigravity, UsageStateMachine.OnAppLaunched(agyState, DateTime.UtcNow));
+            if (ProviderEnabled(ProviderId.System))
+            {
+                sysTimer.Stop();
+                sysTimer.Interval = 250;
+                sysTimer.Start();
+            }
             if (!ProviderEnabled(ProviderId.Claude) && !ProviderEnabled(ProviderId.Antigravity))
             {
                 Render();
@@ -1577,6 +1805,8 @@ namespace ClaudeUsageIsland
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             claudePollTimer.Dispose();
             agyPollTimer.Dispose();
+            sysTimer.Stop();
+            sysTimer.Dispose();
             uiTimer.Dispose();
             hoverTimer.Dispose();
             credDebounceTimer.Dispose();
@@ -1598,6 +1828,13 @@ namespace ClaudeUsageIsland
                 ApplyEffects(ProviderId.Claude, UsageStateMachine.OnManualRefresh(claudeState, now));
             if (ProviderEnabled(ProviderId.Antigravity))
                 ApplyEffects(ProviderId.Antigravity, UsageStateMachine.OnManualRefresh(agyState, now));
+            if (ProviderEnabled(ProviderId.System))
+            {
+                systemState.Snapshot = sysMetrics.Sample();
+                systemState.Phase = UsagePhase.Healthy;
+                Render();
+                UpdateTray();
+            }
         }
 
         void PostToUi(MethodInvoker action)
@@ -1619,6 +1856,14 @@ namespace ClaudeUsageIsland
                         ApplyEffects(ProviderId.Claude, UsageStateMachine.OnSystemWake(claudeState, now, settings.RefreshSeconds));
                     if (ProviderEnabled(ProviderId.Antigravity))
                         ApplyEffects(ProviderId.Antigravity, UsageStateMachine.OnSystemWake(agyState, now, settings.RefreshSeconds));
+                    if (ProviderEnabled(ProviderId.System))
+                    {
+                        sysMetrics.ResetCpuBaseline();
+                        sysMetrics.PrimeCpuBaseline();
+                        sysTimer.Stop();
+                        sysTimer.Interval = 250;
+                        sysTimer.Start();
+                    }
                 }
             });
         }
@@ -1840,6 +2085,7 @@ namespace ClaudeUsageIsland
             {
                 claudePollTimer.Stop();
                 agyPollTimer.Stop();
+                sysTimer.Stop();
                 uiTimer.Stop();
                 hoverTimer.Stop();
                 credDebounceTimer.Stop();
@@ -1875,6 +2121,15 @@ namespace ClaudeUsageIsland
         {
             List<UsageWindow> list = new List<UsageWindow>();
             if (st == null || st.Snapshot == null) return list;
+            if (st.Profile.Id == ProviderId.System)
+            {
+                foreach (UsageWindow w in st.Snapshot.Windows)
+                {
+                    if (w.Key == "sys_cpu" && settings.ShowCpu) list.Add(w);
+                    else if (w.Key == "sys_ram" && settings.ShowRam) list.Add(w);
+                }
+                return list;
+            }
             foreach (UsageWindow w in st.Snapshot.Windows)
             {
                 if (w.Key == "five_hour" && settings.ShowSession) list.Add(w);
@@ -1950,37 +2205,58 @@ namespace ClaudeUsageIsland
             return p;
         }
 
-        static GraphicsPath SteppedRounded(int w0, int w1, int H, float splitH, float radius)
+        static GraphicsPath SteppedRounded(List<RowBand> bands, int H, float radius)
         {
             GraphicsPath p = new GraphicsPath();
+            int n = bands.Count;
             float left = 0.5f, top = 0.5f, bottom = H - 0.5f;
-            float right0 = w0 - 0.5f, right1 = w1 - 0.5f;
-            if (w0 > w1)
+            float[] right = new float[n];
+            for (int i = 0; i < n; i++) right[i] = bands[i].Width - 0.5f;
+
+            float[] ySplit = new float[Math.Max(0, n - 1)];
+            for (int i = 0; i < n - 1; i++)
             {
-                float yMid = (float)Math.Round(splitH) - 0.5f;
-                float r = Math.Min(radius, Math.Min(Math.Min(yMid - top, bottom - yMid) / 2f, right0 - right1));
-                float d = r * 2f;
-                p.AddArc(left, top, d, d, 180, 90);
-                p.AddArc(right0 - d, top, d, d, 270, 90);
-                p.AddArc(right0 - d, yMid - d, d, d, 0, 90);
-                p.AddLine(right0 - r, yMid, right1, yMid);
-                p.AddArc(right1 - d, bottom - d, d, d, 0, 90);
-                p.AddArc(left, bottom - d, d, d, 90, 90);
-                p.CloseFigure();
+                float rawSplit = (float)Math.Round(bands[i].Top + bands[i].Height);
+                if (right[i] > right[i + 1]) ySplit[i] = rawSplit - 0.5f;
+                else if (right[i] < right[i + 1]) ySplit[i] = rawSplit + 0.5f;
+                else ySplit[i] = rawSplit;
             }
-            else
+
+            float rTL = Math.Min(radius, Math.Min((bottom - top) / 2f, (right[0] - left) / 2f));
+            float rBL = Math.Min(radius, Math.Min((bottom - top) / 2f, (right[n - 1] - left) / 2f));
+            p.AddArc(left, top, rTL * 2f, rTL * 2f, 180, 90);
+
+            for (int i = 0; i < n; i++)
             {
-                float yMid = (float)Math.Round(splitH) + 0.5f;
-                float r = Math.Min(radius, Math.Min(Math.Min(yMid - top, bottom - yMid) / 2f, right1 - right0));
-                float d = r * 2f;
-                p.AddArc(left, top, d, d, 180, 90);
-                p.AddArc(right0 - d, top, d, d, 270, 90);
-                p.AddLine(right0, top + r, right0, yMid);
-                p.AddArc(right1 - d, yMid, d, d, 270, 90);
-                p.AddArc(right1 - d, bottom - d, d, d, 0, 90);
-                p.AddArc(left, bottom - d, d, d, 90, 90);
-                p.CloseFigure();
+                float yStart = (i == 0) ? top : ySplit[i - 1];
+                float yEnd = (i == n - 1) ? bottom : ySplit[i];
+                float availH = Math.Max(2f, yEnd - yStart);
+
+                float rTop = 0f;
+                if (i == 0) rTop = Math.Min(radius, Math.Min(availH / 2f, (right[0] - left) / 2f));
+                else if (right[i] > right[i - 1]) rTop = Math.Min(radius, Math.Min(availH / 2f, right[i] - right[i - 1]));
+
+                float rBot = 0f;
+                if (i == n - 1) rBot = Math.Min(radius, Math.Min(availH / 2f, (right[n - 1] - left) / 2f));
+                else if (right[i] > right[i + 1]) rBot = Math.Min(radius, Math.Min(availH / 2f, right[i] - right[i + 1]));
+
+                if (rTop > 0.5f)
+                    p.AddArc(right[i] - rTop * 2f, yStart, rTop * 2f, rTop * 2f, 270, 90);
+
+                if (rBot > 0.5f)
+                {
+                    p.AddArc(right[i] - rBot * 2f, yEnd - rBot * 2f, rBot * 2f, rBot * 2f, 0, 90);
+                    if (i < n - 1)
+                        p.AddLine(right[i] - rBot, yEnd, right[i + 1], yEnd);
+                }
+                else
+                {
+                    p.AddLine(right[i], yStart + rTop, right[i], yEnd);
+                }
             }
+
+            p.AddArc(left, bottom - rBL * 2f, rBL * 2f, rBL * 2f, 90, 90);
+            p.CloseFigure();
             return p;
         }
 
@@ -2014,6 +2290,8 @@ namespace ClaudeUsageIsland
             public string Label, Pct, Countdown, Sub;
             public double Percent, Frac;
             public float LabelW, PctW, SubW, CdW;
+            public bool HasGraph;
+            public double[] History;
         }
 
         List<RectangleF> hitBands = new List<RectangleF>();
@@ -2056,9 +2334,107 @@ namespace ClaudeUsageIsland
             g.InterpolationMode = oldInterp;
         }
 
+        static void DrawSystemIcon(Graphics g, float cx, float cy, float size, int alpha)
+        {
+            Color col = Color.FromArgb(alpha, SysAccent);
+            float body = size * 0.58f;
+            float half = body / 2f;
+            float outer = size * 0.44f;
+            float pinOff = size * 0.14f;
+            float strokeW = Math.Max(1.1f, size * 0.095f);
+
+            using (Pen pen = new Pen(col, strokeW))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                // Top and bottom pins
+                g.DrawLine(pen, cx - pinOff, cy - half, cx - pinOff, cy - outer);
+                g.DrawLine(pen, cx + pinOff, cy - half, cx + pinOff, cy - outer);
+                g.DrawLine(pen, cx - pinOff, cy + half, cx - pinOff, cy + outer);
+                g.DrawLine(pen, cx + pinOff, cy + half, cx + pinOff, cy + outer);
+                // Left and right pins
+                g.DrawLine(pen, cx - half, cy - pinOff, cx - outer, cy - pinOff);
+                g.DrawLine(pen, cx - half, cy + pinOff, cx - outer, cy + pinOff);
+                g.DrawLine(pen, cx + half, cy - pinOff, cx + outer, cy - pinOff);
+                g.DrawLine(pen, cx + half, cy + pinOff, cx + outer, cy + pinOff);
+
+                using (GraphicsPath bp = Rounded(new RectangleF(cx - half, cy - half, body, body), size * 0.13f))
+                    g.DrawPath(pen, bp);
+            }
+
+            float core = size * 0.22f;
+            using (SolidBrush br = new SolidBrush(col))
+                g.FillRectangle(br, cx - core / 2f, cy - core / 2f, core, core);
+        }
+
+        static void DrawSparkline(Graphics gg, float gx, float gy, float gw, float gh, double[] hist, Color lineColor, int alpha, float s)
+        {
+            float gr = Math.Min(3.5f * s, gh / 2f);
+            RectangleF rect = new RectangleF(gx, gy, gw, gh);
+            using (GraphicsPath gp = Rounded(rect, gr))
+            {
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(alpha * 210 / 255, 11, 11, 13)))
+                    gg.FillPath(bg, gp);
+
+                GraphicsState saved = gg.Save();
+                gg.SetClip(gp, CombineMode.Intersect);
+
+                using (Pen gridPen = new Pen(Color.FromArgb(alpha * 22 / 255, 255, 255, 255), 1f))
+                    gg.DrawLine(gridPen, gx + 1f, gy + gh * 0.5f, gx + gw - 1f, gy + gh * 0.5f);
+
+                if (hist != null && hist.Length > 0)
+                {
+                    int n = hist.Length == 1 ? 2 : hist.Length;
+                    float plotL = gx + 1f;
+                    float plotR = gx + gw - 1f;
+                    float plotT = gy + 2f * s;
+                    float plotB = gy + gh - 1.5f * s;
+                    float plotH = Math.Max(1f, plotB - plotT);
+
+                    PointF[] pts = new PointF[n];
+                    for (int k = 0; k < n; k++)
+                    {
+                        double v = hist.Length == 1 ? hist[0] : hist[k];
+                        float frac = (float)Math.Max(0.0, Math.Min(1.0, v / 100.0));
+                        float px = plotL + (plotR - plotL) * k / (float)(n - 1);
+                        float py = plotB - frac * plotH;
+                        pts[k] = new PointF(px, py);
+                    }
+
+                    using (GraphicsPath area = new GraphicsPath())
+                    {
+                        area.AddLine(plotL, gy + gh, pts[0].X, pts[0].Y);
+                        area.AddLines(pts);
+                        area.AddLine(pts[n - 1].X, pts[n - 1].Y, plotR, gy + gh);
+                        area.CloseFigure();
+                        using (LinearGradientBrush fill = new LinearGradientBrush(
+                            new PointF(gx, gy), new PointF(gx, gy + gh),
+                            Color.FromArgb(alpha * 96 / 255, lineColor),
+                            Color.FromArgb(alpha * 14 / 255, lineColor)))
+                        {
+                            gg.FillPath(fill, area);
+                        }
+                    }
+
+                    using (Pen linePen = new Pen(Color.FromArgb(alpha, lineColor), Math.Max(1.15f, 1.3f * s)))
+                    {
+                        linePen.LineJoin = LineJoin.Round;
+                        linePen.StartCap = LineCap.Round;
+                        linePen.EndCap = LineCap.Round;
+                        gg.DrawLines(linePen, pts);
+                    }
+                }
+
+                gg.Restore(saved);
+                using (Pen borderPen = new Pen(Color.FromArgb(alpha * 145 / 255, 72, 72, 80), 1f))
+                    gg.DrawPath(borderPen, gp);
+            }
+        }
+
         bool ProviderLimitReached(UsageState st, DateTime nowUtc, out DateTime? earliestReset)
         {
             earliestReset = null;
+            if (st.Profile.Id == ProviderId.System) return false;
             if (!settings.HideWhenLimitReached) return false;
             List<UsageWindow> wins = VisibleWindows(st);
             if (wins.Count == 0) return false;
@@ -2080,15 +2456,10 @@ namespace ClaudeUsageIsland
             allHidden = false;
             nextResetUtc = null;
             List<UsageState> enabled = new List<UsageState>();
-            if (settings.TopProvider == "Antigravity")
+            ProviderId[] order = OrderedProviderIds();
+            for (int i = 0; i < order.Length; i++)
             {
-                if (ProviderEnabled(ProviderId.Antigravity)) enabled.Add(agyState);
-                if (ProviderEnabled(ProviderId.Claude)) enabled.Add(claudeState);
-            }
-            else
-            {
-                if (ProviderEnabled(ProviderId.Claude)) enabled.Add(claudeState);
-                if (ProviderEnabled(ProviderId.Antigravity)) enabled.Add(agyState);
+                if (ProviderEnabled(order[i])) enabled.Add(StateFor(order[i]));
             }
 
             List<UsageState> visible = new List<UsageState>();
@@ -2158,6 +2529,7 @@ namespace ClaudeUsageIsland
                 {
                     float gap = island ? 14f * s : 12f * s;
                     float bw = 34f * s, bh = 5f * s;
+                    float gw = 48f * s, gh = 16f * s;
                     DateTime nowUtc = DateTime.UtcNow;
 
                     List<List<UsageWindow>> rowWins = new List<List<UsageWindow>>();
@@ -2175,6 +2547,7 @@ namespace ClaudeUsageIsland
                     float[] emptyMsgW = new float[rows.Count];
                     float[] staleBadgeW = new float[rows.Count];
                     float[] colLabelW = new float[maxCols];
+                    float[] colVisualW = new float[maxCols];
                     float[] colPctW = new float[maxCols];
                     float[] colSubW = new float[maxCols];
                     float[] colItemW = new float[maxCols];
@@ -2220,13 +2593,18 @@ namespace ClaudeUsageIsland
                                 cell.Label = countdown ?? w.Short;
                                 cell.LabelW = g.MeasureString(cell.Label, fLabel, PointF.Empty, sf).Width;
                                 if (cell.LabelW > colLabelW[i]) colLabelW[i] = cell.LabelW;
+                                cell.HasGraph = settings.ShowSystemGraphs && w.History != null && w.History.Length > 0;
+                                cell.History = w.History;
+                                float vwReq = cell.HasGraph ? gw : bw;
+                                if (vwReq > colVisualW[i]) colVisualW[i] = vwReq;
                                 if (rowExpanded)
                                 {
                                     string sub;
-                                    if (!w.ResetsUtc.HasValue) sub = w.Long;
+                                    if (!string.IsNullOrEmpty(w.Detail)) sub = w.Detail;
+                                    else if (!w.ResetsUtc.HasValue) sub = w.Long;
                                     else if (w.Key == "five_hour") sub = w.ResetsUtc.Value <= nowUtc ? "resets now" : "resets at " + ResetTime(w.ResetsUtc.Value);
                                     else sub = "resets in " + Until(w.ResetsUtc);
-                                    if (w.Key != "five_hour" && w.Key != "seven_day")
+                                    if (string.IsNullOrEmpty(w.Detail) && w.Key != "five_hour" && w.Key != "seven_day")
                                         sub = w.Long.Replace("Weekly ", "") + " - " + sub;
                                     cell.Sub = sub;
                                     cell.SubW = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
@@ -2249,9 +2627,15 @@ namespace ClaudeUsageIsland
                     for (int i = 0; i < maxCols; i++)
                     {
                         if (island)
-                            colItemW[i] = Math.Max(colLabelW[i] + 6f * s + bw + 6f * s + colPctW[i], colSubW[i]);
+                        {
+                            float vw = colVisualW[i] > 0f ? colVisualW[i] : bw;
+                            colVisualW[i] = vw;
+                            colItemW[i] = Math.Max(colLabelW[i] + 6f * s + vw + 6f * s + colPctW[i], colSubW[i]);
+                        }
                         else
+                        {
                             colItemW[i] = (colHasCd[i] ? colLabelW[i] + 5f * s : 0f) + colPctW[i];
+                        }
                     }
 
                     float[] alignedRowW = new float[rows.Count];
@@ -2278,12 +2662,31 @@ namespace ClaudeUsageIsland
                         if (alignedRowW[ri] > maxAlignedW) maxAlignedW = alignedRowW[ri];
                     }
 
-                    maxRowWidth = maxAlignedW;
-                    int totalW = Math.Max(R(maxRowWidth), R(singleH));
                     float baseRadius = (rows.Count > 1 ? 11f : 15f) * s;
-                    int r0W = rows.Count > 0 ? R(alignedRowW[0]) : totalW;
-                    int r1W = rows.Count > 1 ? R(alignedRowW[1]) : totalW;
-                    stepped = rows.Count == 2 && Math.Abs(r0W - r1W) >= Math.Ceiling(baseRadius);
+                    int snapThresh = (int)Math.Ceiling(baseRadius);
+                    int[] rowW = new int[rows.Count];
+                    for (int ri = 0; ri < rows.Count; ri++) rowW[ri] = R(alignedRowW[ri]);
+                    for (int pass = 0; pass < rows.Count; pass++)
+                    {
+                        for (int a = 0; a < rows.Count; a++)
+                        {
+                            for (int b = 0; b < rows.Count; b++)
+                            {
+                                if (rowW[a] < rowW[b] && (rowW[b] - rowW[a]) < snapThresh)
+                                    rowW[a] = rowW[b];
+                            }
+                        }
+                    }
+                    int totalW = R(singleH);
+                    for (int ri = 0; ri < rows.Count; ri++)
+                        if (rowW[ri] > totalW) totalW = rowW[ri];
+                    maxRowWidth = (float)totalW;
+                    stepped = false;
+                    if (rows.Count > 1)
+                    {
+                        for (int ri = 0; ri < rows.Count; ri++)
+                            if (rowW[ri] != totalW) { stepped = true; break; }
+                    }
 
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
@@ -2304,9 +2707,10 @@ namespace ClaudeUsageIsland
                         RowBand band = new RowBand();
                         band.Left = 0f;
                         band.Top = rowTop;
-                        band.Width = stepped ? (float)R(alignedRowW[ri]) : (float)totalW;
+                        band.Width = stepped ? (float)rowW[ri] : (float)totalW;
                         band.Height = rh;
-                        band.Tint = st.Profile.Id == ProviderId.Antigravity ? AgyTint : ClaudeTint;
+                        band.Tint = st.Profile.Id == ProviderId.Antigravity ? AgyTint
+                            : (st.Profile.Id == ProviderId.System ? SysTint : ClaudeTint);
                         bands.Add(band);
 
                         float x = padX;
@@ -2316,7 +2720,10 @@ namespace ClaudeUsageIsland
                         ProviderId pid = st.Profile.Id;
                         ops.Add(delegate(Graphics gg)
                         {
-                            DrawIconImage(gg, pid == ProviderId.Antigravity ? AgyIconBmp : ClaudeIconBmp, icx, icy, iconSize, iconAlpha);
+                            if (pid == ProviderId.System)
+                                DrawSystemIcon(gg, icx, icy, iconSize, iconAlpha);
+                            else
+                                DrawIconImage(gg, pid == ProviderId.Antigravity ? AgyIconBmp : ClaudeIconBmp, icx, icy, iconSize, iconAlpha);
                         });
                         x += iconSize + iconGap;
 
@@ -2342,20 +2749,32 @@ namespace ClaudeUsageIsland
                                     string label = cell.Label;
                                     float lw = cell.LabelW;
                                     float pw = cell.PctW;
+                                    float vw = colVisualW[i];
                                     float lx = x, bx = x + colLabelW[i] + 6f * s;
-                                    float px = bx + bw + 6f * s + (colPctW[i] - pw);
+                                    float px = bx + vw + 6f * s + (colPctW[i] - pw);
                                     double frac = cell.Frac;
                                     string pct = cell.Pct;
+                                    bool hasGraph = cell.HasGraph;
+                                    double[] hist = cell.History;
+                                    Color baseCol = ColorFor(cell.Percent);
+                                    int cellAlpha = alpha;
                                     ops.Add(delegate(Graphics gg)
                                     {
                                         using (SolidBrush b = new SolidBrush(dim)) gg.DrawString(label, fLabel, b, new RectangleF(lx, cy1 - 10f * s, lw + 4, 20f * s), sf);
-                                        using (GraphicsPath tp = Rounded(new RectangleF(bx, cy1 - bh / 2, bw, bh), bh / 2))
-                                        using (SolidBrush tb = new SolidBrush(track)) gg.FillPath(tb, tp);
-                                        if (frac > 0)
+                                        if (hasGraph)
                                         {
-                                            float fw = Math.Max(bh, (float)(bw * frac));
-                                            using (GraphicsPath fp = Rounded(new RectangleF(bx, cy1 - bh / 2, fw, bh), bh / 2))
-                                            using (SolidBrush fb = new SolidBrush(c)) gg.FillPath(fb, fp);
+                                            DrawSparkline(gg, bx, cy1 - gh / 2f, vw, gh, hist, baseCol, cellAlpha, s);
+                                        }
+                                        else
+                                        {
+                                            using (GraphicsPath tp = Rounded(new RectangleF(bx, cy1 - bh / 2, vw, bh), bh / 2))
+                                            using (SolidBrush tb = new SolidBrush(track)) gg.FillPath(tb, tp);
+                                            if (frac > 0)
+                                            {
+                                                float fw = Math.Max(bh, (float)(vw * frac));
+                                                using (GraphicsPath fp = Rounded(new RectangleF(bx, cy1 - bh / 2, fw, bh), bh / 2))
+                                                using (SolidBrush fb = new SolidBrush(c)) gg.FillPath(fb, fp);
+                                            }
                                         }
                                         using (SolidBrush b = new SolidBrush(c)) gg.DrawString(pct, fPct, b, new RectangleF(px, cy1 - 10f * s, pw + 4, 20f * s), sf);
                                     });
@@ -2408,8 +2827,8 @@ namespace ClaudeUsageIsland
                 {
                     g.Clear(Color.Transparent);
                     float radius = Math.Min(H / 2f, (bands.Count > 1 ? 11f : 15f) * s);
-                    using (GraphicsPath p = (stepped && bands.Count == 2)
-                        ? SteppedRounded((int)bands[0].Width, (int)bands[1].Width, H, bands[0].Height, radius)
+                    using (GraphicsPath p = (stepped && bands.Count >= 2)
+                        ? SteppedRounded(bands, H, radius)
                         : Rounded(new RectangleF(0.5f, 0.5f, W - 1f, H - 1f), radius))
                     {
                         using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
@@ -2423,20 +2842,29 @@ namespace ClaudeUsageIsland
                         }
                         if (bands.Count > 1)
                         {
-                            float splitY = (float)Math.Round(bands[0].Top + bands[0].Height) + 0.5f;
-                            float seamW = Math.Min(bands[0].Width, bands[1].Width) - 0.5f;
                             using (Pen divPen = new Pen(DividerColor, 1f))
-                                g.DrawLine(divPen, 0.5f, splitY, seamW, splitY);
+                            {
+                                for (int bi = 0; bi < bands.Count - 1; bi++)
+                                {
+                                    float splitY = (float)Math.Round(bands[bi].Top + bands[bi].Height)
+                                        + (bands[bi].Width > bands[bi + 1].Width ? -0.5f : 0.5f);
+                                    float seamW = Math.Min(bands[bi].Width, bands[bi + 1].Width) - 0.5f;
+                                    g.DrawLine(divPen, 0.5f, splitY, seamW, splitY);
+                                }
+                            }
                         }
                         g.Restore(saved);
 
                         foreach (Action<Graphics> op in ops) op(g);
                     }
                     hitBands.Clear();
-                    if (stepped && bands.Count == 2)
+                    if (stepped && bands.Count >= 2)
                     {
-                        hitBands.Add(new RectangleF(0, bands[0].Top, bands[0].Width, bands[0].Height + 1f));
-                        hitBands.Add(new RectangleF(0, bands[1].Top - 1f, bands[1].Width, bands[1].Height + 1f));
+                        for (int bi = 0; bi < bands.Count; bi++)
+                        {
+                            float topPad = bi > 0 ? 1f : 0f;
+                            hitBands.Add(new RectangleF(0, bands[bi].Top - topPad, bands[bi].Width, bands[bi].Height + 1f));
+                        }
                     }
                     else
                     {
@@ -2736,28 +3164,140 @@ namespace ClaudeUsageIsland
             return sb.Length == 0 ? (st.Profile.Name + " usage") : sb.ToString();
         }
 
+        string FormatSystemTrayLine(bool compact)
+        {
+            UsageWindow cpu = FindWindow(systemState, "sys_cpu");
+            UsageWindow ram = FindWindow(systemState, "sys_ram");
+            List<string> parts = new List<string>();
+            if (settings.ShowCpu && cpu != null) parts.Add("CPU " + Pct(cpu.Percent));
+            if (settings.ShowRam && ram != null) parts.Add("RAM " + Pct(ram.Percent));
+            if (parts.Count == 0) return "System: hidden";
+            if (compact) return string.Join(", ", parts.ToArray());
+            string line = "Sys: " + string.Join(", ", parts.ToArray());
+            if (!compact && settings.ShowRam && ram != null && !string.IsNullOrEmpty(ram.Detail))
+            {
+                string withGb = "CPU: " + (cpu != null ? Pct(cpu.Percent) : "-") + "\nRAM: " + Pct(ram.Percent) + " (" + ram.Detail + ")";
+                if (!settings.ShowCpu) withGb = "RAM: " + Pct(ram.Percent) + " (" + ram.Detail + ")";
+                return withGb;
+            }
+            return line;
+        }
+
         void UpdateTray()
         {
             if (claudeState.ShuttingDown || IsDisposed) return;
             DateTime nowUtc = DateTime.UtcNow;
             bool showC = ProviderEnabled(ProviderId.Claude);
             bool showA = ProviderEnabled(ProviderId.Antigravity);
+            bool showS = ProviderEnabled(ProviderId.System);
 
             // NotifyIcon.Text has a hard 63-char limit; ensure any active error badge isn't clipped off.
             string tip;
             if (showC && showA)
             {
-                tip = settings.TopProvider == "Antigravity"
-                    ? (FormatTrayLine("Agy", agyState, nowUtc) + "\n" + FormatTrayLine("Claude", claudeState, nowUtc))
-                    : (FormatTrayLine("Claude", claudeState, nowUtc) + "\n" + FormatTrayLine("Agy", agyState, nowUtc));
+                List<string> lines = new List<string>();
+                ProviderId[] ord = OrderedProviderIds();
+                for (int i = 0; i < ord.Length; i++)
+                {
+                    if (ord[i] == ProviderId.Claude && showC) lines.Add(FormatTrayLine("Claude", claudeState, nowUtc));
+                    else if (ord[i] == ProviderId.Antigravity && showA) lines.Add(FormatTrayLine("Agy", agyState, nowUtc));
+                    else if (ord[i] == ProviderId.System && showS) lines.Add(FormatSystemTrayLine(true));
+                }
+                tip = string.Join("\n", lines.ToArray());
+                if (tip.Length > 63 && showS)
+                {
+                    // Compact quota lines to 5h so all 3 rows fit within 63 chars.
+                    lines.Clear();
+                    for (int i = 0; i < ord.Length; i++)
+                    {
+                        if (ord[i] == ProviderId.Claude && showC)
+                        {
+                            UsageWindow s5 = PrimarySessionWindow(claudeState);
+                            lines.Add(s5 != null ? ("Claude " + Pct(EffectivePercent(s5, nowUtc)) + (claudeState.ErrorBadge != null ? " - " + claudeState.ErrorBadge : "")) : FormatTrayLine("Claude", claudeState, nowUtc));
+                        }
+                        else if (ord[i] == ProviderId.Antigravity && showA)
+                        {
+                            UsageWindow s5 = PrimarySessionWindow(agyState);
+                            lines.Add(s5 != null ? ("Agy " + Pct(EffectivePercent(s5, nowUtc)) + (agyState.ErrorBadge != null ? " - " + agyState.ErrorBadge : "")) : FormatTrayLine("Agy", agyState, nowUtc));
+                        }
+                        else if (ord[i] == ProviderId.System && showS)
+                        {
+                            lines.Add(FormatSystemTrayLine(true));
+                        }
+                    }
+                    tip = string.Join("\n", lines.ToArray());
+                }
             }
             else if (showC)
+            {
                 tip = FormatSingleTrayTip(claudeState, nowUtc);
+                if (showS)
+                {
+                    string sysLine = FormatSystemTrayLine(true);
+                    if (tip.Length + 1 + sysLine.Length <= 63) tip += "\n" + sysLine;
+                    else tip = FormatTrayLine("Claude", claudeState, nowUtc) + "\n" + sysLine;
+                }
+            }
             else if (showA)
+            {
                 tip = FormatSingleTrayTip(agyState, nowUtc);
+                if (showS)
+                {
+                    string sysLine = FormatSystemTrayLine(true);
+                    if (tip.Length + 1 + sysLine.Length <= 63) tip += "\n" + sysLine;
+                    else tip = FormatTrayLine("Agy", agyState, nowUtc) + "\n" + sysLine;
+                }
+            }
+            else if (showS)
+            {
+                tip = FormatSystemTrayLine(false);
+            }
             else
+            {
                 tip = "Claude Usage Island (no providers shown)";
-            tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            }
+
+            string clippedTip = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            if (clippedTip != lastTrayTip)
+            {
+                tray.Text = clippedTip;
+                lastTrayTip = clippedTip;
+            }
+
+            // Build a visual cache key so 2s SystemMetrics ticks don't churn GDI HICON handles unnecessarily.
+            string visualKey;
+            UsageWindow cpuWin = showS ? FindWindow(systemState, "sys_cpu") : null;
+            UsageWindow ramWin = showS ? FindWindow(systemState, "sys_ram") : null;
+            if (showC && showA)
+            {
+                UsageWindow cw = PrimarySessionWindow(claudeState);
+                UsageWindow aw = PrimarySessionWindow(agyState);
+                visualKey = "CA|" + settings.TopProvider + "|"
+                    + (cw != null ? Math.Round(EffectivePercent(cw, nowUtc)).ToString(CultureInfo.InvariantCulture) : "n") + "|"
+                    + (aw != null ? Math.Round(EffectivePercent(aw, nowUtc)).ToString(CultureInfo.InvariantCulture) : "n") + "|"
+                    + (claudeState.ErrorBadge != null ? "1" : "0") + (agyState.ErrorBadge != null ? "1" : "0") + "|"
+                    + (claudeState.ErrorMessage != null ? "1" : "0") + (agyState.ErrorMessage != null ? "1" : "0");
+            }
+            else if (showC || showA)
+            {
+                UsageState single = showA ? agyState : claudeState;
+                UsageWindow sw = PrimarySessionWindow(single);
+                visualKey = (showA ? "A|" : "C|")
+                    + (sw != null ? Math.Round(EffectivePercent(sw, nowUtc)).ToString(CultureInfo.InvariantCulture) : "n") + "|"
+                    + (single.ErrorBadge != null ? "1" : "0") + (single.ErrorMessage != null ? "1" : "0");
+            }
+            else if (showS)
+            {
+                visualKey = "S|" + (settings.ShowCpu && cpuWin != null ? Math.Round(cpuWin.Percent).ToString(CultureInfo.InvariantCulture) : "n")
+                    + "|" + (settings.ShowRam && ramWin != null ? Math.Round(ramWin.Percent).ToString(CultureInfo.InvariantCulture) : "n");
+            }
+            else
+            {
+                visualKey = "NONE";
+            }
+
+            if (visualKey == lastTrayVisualKey && trayIcon != null) return;
+            lastTrayVisualKey = visualKey;
 
             using (Bitmap bmp = new Bitmap(32, 32))
             {
@@ -2809,10 +3349,10 @@ namespace ClaudeUsageIsland
                             using (SolidBrush badge = new SolidBrush(Amber)) g.FillEllipse(badge, 22, 22, 8, 8);
                         }
                     }
-                    else
+                    else if (showC || showA)
                     {
                         UsageState single = showA ? agyState : claudeState;
-                        UsageWindow session = (showC || showA) ? PrimarySessionWindow(single) : null;
+                        UsageWindow session = PrimarySessionWindow(single);
                         using (Pen track = new Pen(TrackColor, 5f)) g.DrawEllipse(track, 5, 5, 22, 22);
                         if (session != null)
                         {
@@ -2827,9 +3367,41 @@ namespace ClaudeUsageIsland
                         }
                         else
                         {
-                            Color dotColor = (!showC && !showA) ? DimColor : (single.ErrorMessage != null ? Amber : (showA ? AgyAccent : Accent));
+                            Color dotColor = single.ErrorMessage != null ? Amber : (showA ? AgyAccent : Accent);
                             using (SolidBrush b = new SolidBrush(dotColor)) g.FillEllipse(b, 12, 12, 8, 8);
                         }
+                    }
+                    else if (showS && ((settings.ShowCpu && cpuWin != null) || (settings.ShowRam && ramWin != null)))
+                    {
+                        bool hasCpu = settings.ShowCpu && cpuWin != null;
+                        bool hasRam = settings.ShowRam && ramWin != null;
+                        if (hasCpu && hasRam)
+                        {
+                            using (Pen track = new Pen(TrackColor, 3.5f))
+                            {
+                                g.DrawEllipse(track, 3, 3, 26, 26);
+                                g.DrawEllipse(track, 9, 9, 14, 14);
+                            }
+                            float cSweep = (float)(Math.Max(0, Math.Min(100, cpuWin.Percent)) * 3.6);
+                            if (cSweep > 0)
+                                using (Pen arc = new Pen(ColorFor(cpuWin.Percent), 3.5f)) g.DrawArc(arc, 3, 3, 26, 26, -90, Math.Max(cSweep, 8));
+                            float rSweep = (float)(Math.Max(0, Math.Min(100, ramWin.Percent)) * 3.6);
+                            if (rSweep > 0)
+                                using (Pen arc = new Pen(ColorFor(ramWin.Percent), 3.5f)) g.DrawArc(arc, 9, 9, 14, 14, -90, Math.Max(rSweep, 8));
+                        }
+                        else
+                        {
+                            double p = hasCpu ? cpuWin.Percent : ramWin.Percent;
+                            using (Pen track = new Pen(TrackColor, 5f)) g.DrawEllipse(track, 5, 5, 22, 22);
+                            float sweep = (float)(Math.Max(0, Math.Min(100, p)) * 3.6);
+                            if (sweep > 0)
+                                using (Pen arc = new Pen(ColorFor(p), 5f)) g.DrawArc(arc, 5, 5, 22, 22, -90, Math.Max(sweep, 8));
+                        }
+                    }
+                    else
+                    {
+                        using (Pen track = new Pen(TrackColor, 5f)) g.DrawEllipse(track, 5, 5, 22, 22);
+                        using (SolidBrush b = new SolidBrush(showS ? SysAccent : DimColor)) g.FillEllipse(b, 12, 12, 8, 8);
                     }
                 }
                 IntPtr h = bmp.GetHicon();
@@ -2857,6 +3429,21 @@ namespace ClaudeUsageIsland
 
         static string FormatProviderMenuStatus(UsageState st, DateTime nowUtc)
         {
+            if (st.Profile.Id == ProviderId.System)
+            {
+                UsageWindow cpu = FindWindow(st, "sys_cpu");
+                UsageWindow ram = FindWindow(st, "sys_ram");
+                if (cpu == null && ram == null) return "System: sampling...";
+                List<string> parts = new List<string>();
+                if (cpu != null) parts.Add("CPU " + Pct(cpu.Percent));
+                if (ram != null)
+                {
+                    string r = "RAM " + Pct(ram.Percent);
+                    if (!string.IsNullOrEmpty(ram.Detail)) r += " (" + ram.Detail + ")";
+                    parts.Add(r);
+                }
+                return "System: " + string.Join(", ", parts.ToArray());
+            }
             string statusText;
             if (st.Snapshot != null)
             {
@@ -2889,6 +3476,28 @@ namespace ClaudeUsageIsland
 
         void ToggleProvider(ProviderId id, bool enable)
         {
+            if (id == ProviderId.System)
+            {
+                settings.ShowSystem = enable;
+                settings.Save();
+                if (enable)
+                {
+                    sysMetrics.ResetCpuBaseline();
+                    sysMetrics.PrimeCpuBaseline();
+                    systemState.Snapshot = sysMetrics.Sample();
+                    systemState.Phase = UsagePhase.Healthy;
+                    sysTimer.Stop();
+                    sysTimer.Interval = 250;
+                    sysTimer.Start();
+                }
+                else
+                {
+                    sysTimer.Stop();
+                }
+                Render();
+                UpdateTray();
+                return;
+            }
             UsageState st = StateFor(id);
             if (id == ProviderId.Claude) settings.ShowClaude = enable;
             else settings.ShowAntigravity = enable;
@@ -2917,45 +3526,24 @@ namespace ClaudeUsageIsland
             DateTime nowUtc = DateTime.UtcNow;
             bool showC = ProviderEnabled(ProviderId.Claude);
             bool showA = ProviderEnabled(ProviderId.Antigravity);
+            bool showS = ProviderEnabled(ProviderId.System);
 
-            if (settings.TopProvider == "Antigravity")
+            ProviderId[] ord = OrderedProviderIds();
+            for (int i = 0; i < ord.Length; i++)
             {
-                if (showA)
-                {
-                    ToolStripMenuItem infoA = new ToolStripMenuItem(FormatProviderMenuStatus(agyState, nowUtc));
-                    infoA.Enabled = false;
-                    menu.Items.Add(infoA);
-                }
-                if (showC)
-                {
-                    ToolStripMenuItem infoC = new ToolStripMenuItem(FormatProviderMenuStatus(claudeState, nowUtc));
-                    infoC.Enabled = false;
-                    menu.Items.Add(infoC);
-                }
+                if (!ProviderEnabled(ord[i])) continue;
+                ToolStripMenuItem info = new ToolStripMenuItem(FormatProviderMenuStatus(StateFor(ord[i]), nowUtc));
+                info.Enabled = false;
+                menu.Items.Add(info);
             }
-            else
-            {
-                if (showC)
-                {
-                    ToolStripMenuItem infoC = new ToolStripMenuItem(FormatProviderMenuStatus(claudeState, nowUtc));
-                    infoC.Enabled = false;
-                    menu.Items.Add(infoC);
-                }
-                if (showA)
-                {
-                    ToolStripMenuItem infoA = new ToolStripMenuItem(FormatProviderMenuStatus(agyState, nowUtc));
-                    infoA.Enabled = false;
-                    menu.Items.Add(infoA);
-                }
-            }
-            if (!showC && !showA)
+            if (!showC && !showA && !showS)
             {
                 ToolStripMenuItem infoNone = new ToolStripMenuItem("No providers shown");
                 infoNone.Enabled = false;
                 menu.Items.Add(infoNone);
             }
 
-            bool canRefresh = (showC && !claudeState.IsRateLimited(nowUtc)) || (showA && !agyState.IsRateLimited(nowUtc));
+            bool canRefresh = (showC && !claudeState.IsRateLimited(nowUtc)) || (showA && !agyState.IsRateLimited(nowUtc)) || showS;
             ToolStripMenuItem refreshItem = Item("Refresh now", false, delegate { RefreshNow(); });
             refreshItem.Enabled = canRefresh;
             menu.Items.Add(refreshItem);
@@ -2973,15 +3561,21 @@ namespace ClaudeUsageIsland
             ToolStripMenuItem show = new ToolStripMenuItem("Show");
             show.DropDownItems.Add(Item("Claude", showC, delegate { ToggleProvider(ProviderId.Claude, !showC); }));
             show.DropDownItems.Add(Item("Antigravity (agy)", showA, delegate { ToggleProvider(ProviderId.Antigravity, !showA); }));
+            show.DropDownItems.Add(Item("System (CPU & RAM)", showS, delegate { ToggleProvider(ProviderId.System, !showS); }));
             show.DropDownItems.Add(Item("Antigravity other providers (Claude / GPT)", settings.ShowAgyModels, delegate { settings.ShowAgyModels = !settings.ShowAgyModels; Changed(); }));
             ToolStripMenuItem topRow = new ToolStripMenuItem("Top row");
-            topRow.DropDownItems.Add(Item("Claude", settings.TopProvider != "Antigravity", delegate { settings.TopProvider = "Claude"; Changed(); }));
+            topRow.DropDownItems.Add(Item("Claude", settings.TopProvider != "Antigravity" && settings.TopProvider != "System", delegate { settings.TopProvider = "Claude"; Changed(); }));
             topRow.DropDownItems.Add(Item("Antigravity (agy)", settings.TopProvider == "Antigravity", delegate { settings.TopProvider = "Antigravity"; Changed(); }));
+            topRow.DropDownItems.Add(Item("System (CPU & RAM)", settings.TopProvider == "System", delegate { settings.TopProvider = "System"; Changed(); }));
             show.DropDownItems.Add(topRow);
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Session limit (5h)", settings.ShowSession, delegate { settings.ShowSession = !settings.ShowSession; Changed(); }));
             show.DropDownItems.Add(Item("Weekly limit (7d)", settings.ShowWeekly, delegate { settings.ShowWeekly = !settings.ShowWeekly; Changed(); }));
             show.DropDownItems.Add(Item("Claude model-specific weekly limits", settings.ShowModels, delegate { settings.ShowModels = !settings.ShowModels; Changed(); }));
+            show.DropDownItems.Add(new ToolStripSeparator());
+            show.DropDownItems.Add(Item("CPU usage", settings.ShowCpu, delegate { settings.ShowCpu = !settings.ShowCpu; Changed(); }));
+            show.DropDownItems.Add(Item("RAM usage", settings.ShowRam, delegate { settings.ShowRam = !settings.ShowRam; Changed(); }));
+            show.DropDownItems.Add(Item("CPU & RAM graphs", settings.ShowSystemGraphs, delegate { settings.ShowSystemGraphs = !settings.ShowSystemGraphs; Changed(); }));
             show.DropDownItems.Add(new ToolStripSeparator());
             show.DropDownItems.Add(Item("Countdown labels (time until reset)", settings.CountdownLabels, delegate { settings.CountdownLabels = !settings.CountdownLabels; Changed(); }));
             show.DropDownItems.Add(Item("Hide when limits reached", settings.HideWhenLimitReached, delegate { settings.HideWhenLimitReached = !settings.HideWhenLimitReached; Changed(); }));

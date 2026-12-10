@@ -15,7 +15,8 @@ final class Settings {
         d.register(defaults: [
             "Style": "Island",
             "ShowSession": true, "ShowWeekly": true, "ShowModels": true, "ShowAgyModels": false,
-            "ShowClaude": true, "TopProvider": "Claude",
+            "ShowClaude": true, "ShowSystem": true, "ShowCpu": true, "ShowRam": true, "ShowSystemGraphs": true,
+            "TopProvider": "Claude",
             "Opacity": 95, "RefreshSeconds": 300,
             "ClickThrough": false, "ExpandOnHover": true, "Locked": false, "CountdownLabels": false,
             "HideWhenLimitReached": false,
@@ -41,9 +42,19 @@ final class Settings {
     var showModels: Bool { get { d.bool(forKey: "ShowModels") } set { d.set(newValue, forKey: "ShowModels") } }
     var showAgyModels: Bool { get { d.bool(forKey: "ShowAgyModels") } set { d.set(newValue, forKey: "ShowAgyModels") } }
     var showClaude: Bool { get { d.bool(forKey: "ShowClaude") } set { d.set(newValue, forKey: "ShowClaude") } }
+    var showSystem: Bool { get { d.bool(forKey: "ShowSystem") } set { d.set(newValue, forKey: "ShowSystem") } }
+    var showCpu: Bool { get { d.bool(forKey: "ShowCpu") } set { d.set(newValue, forKey: "ShowCpu") } }
+    var showRam: Bool { get { d.bool(forKey: "ShowRam") } set { d.set(newValue, forKey: "ShowRam") } }
+    var showSystemGraphs: Bool { get { d.bool(forKey: "ShowSystemGraphs") } set { d.set(newValue, forKey: "ShowSystemGraphs") } }
     var topProvider: String {
-        get { d.string(forKey: "TopProvider") == "Antigravity" ? "Antigravity" : "Claude" }
-        set { d.set(newValue == "Antigravity" ? "Antigravity" : "Claude", forKey: "TopProvider") }
+        get {
+            let v = d.string(forKey: "TopProvider")
+            return (v == "Antigravity" || v == "System") ? v! : "Claude"
+        }
+        set {
+            let v = (newValue == "Antigravity" || newValue == "System") ? newValue : "Claude"
+            d.set(v, forKey: "TopProvider")
+        }
     }
     var showAntigravity: Bool? {
         get { d.object(forKey: "ShowAntigravity") as? Bool }
@@ -93,6 +104,7 @@ final class Settings {
 enum ProviderId {
     case claude
     case antigravity
+    case system
 }
 
 struct ProviderProfile {
@@ -119,6 +131,13 @@ struct ProviderProfile {
         expiredAuthMessage: "agy login expired",
         missingBinaryMessage: "agy CLI not found",
         missingBinaryBadge: "No agy")
+
+    static let system = ProviderProfile(
+        id: .system, name: "System", usesCredWatcher: false,
+        loadingMessage: "System metrics...",
+        missingAuthMessage: "",
+        expiredAuthMessage: "",
+        missingBinaryMessage: nil, missingBinaryBadge: nil)
 }
 
 struct UsageWindow {
@@ -127,6 +146,8 @@ struct UsageWindow {
     let long: String
     let percent: Double
     let resets: Date?
+    var detail: String? = nil
+    var history: [Double]? = nil
 }
 
 struct Snapshot {
@@ -1159,6 +1180,129 @@ enum AgyClient {
     }
 }
 
+// MARK: - System Metrics (CPU & RAM via Mach host_statistics)
+
+final class SystemMetrics {
+    static let historyCapacity = 45
+    private static let hostPort: mach_port_t = mach_host_self()
+    private static let totalRamBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    private static let pageSizeBytes: UInt64 = {
+        var ps: vm_size_t = 0
+        if host_page_size(hostPort, &ps) == KERN_SUCCESS && ps > 0 {
+            return UInt64(ps)
+        }
+        return 4096
+    }()
+
+    private var hasPrevCpu = false
+    private var prevCpu: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+    private var lastCpuPct: Double = 0
+    private var cpuSamples: [Double] = []
+    private var ramSamples: [Double] = []
+    private(set) var lastUsedRamGb: Double = 0
+    private(set) var lastTotalRamGb: Double = Double(totalRamBytes) / 1_073_741_824.0
+
+    private func readCpuTicks() -> (UInt32, UInt32, UInt32, UInt32)? {
+        var load = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &load) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(Self.hostPort, HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        return load.cpu_ticks
+    }
+
+    private static func pushSample(_ list: inout [Double], _ value: Double) {
+        list.append(value)
+        if list.count > historyCapacity {
+            list.removeFirst(list.count - historyCapacity)
+        }
+    }
+
+    private static func buildPlotArray(_ samples: [Double], fallback: Double) -> [Double] {
+        if samples.isEmpty {
+            return [Double](repeating: fallback, count: historyCapacity)
+        }
+        if samples.count >= historyCapacity {
+            return Array(samples.suffix(historyCapacity))
+        }
+        let pad = historyCapacity - samples.count
+        return [Double](repeating: samples[0], count: pad) + samples
+    }
+
+    func primeCpuBaseline() {
+        if let ticks = readCpuTicks() {
+            prevCpu = ticks
+            hasPrevCpu = true
+        }
+    }
+
+    func resetCpuBaseline() {
+        hasPrevCpu = false
+    }
+
+    func sample() -> Snapshot {
+        if let ticks = readCpuTicks() {
+            if hasPrevCpu {
+                let userD = UInt64(ticks.0 &- prevCpu.0)
+                let sysD = UInt64(ticks.1 &- prevCpu.1)
+                let idleD = UInt64(ticks.2 &- prevCpu.2)
+                let niceD = UInt64(ticks.3 &- prevCpu.3)
+                let busyD = userD + sysD + niceD
+                let totalD = busyD + idleD
+                if totalD > 0 {
+                    lastCpuPct = min(100.0, max(0.0, Double(busyD) * 100.0 / Double(totalD)))
+                    Self.pushSample(&cpuSamples, lastCpuPct)
+                }
+            }
+            prevCpu = ticks
+            hasPrevCpu = true
+        }
+
+        var ramPct = 0.0
+        var vmStat = vm_statistics64()
+        var vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let vmKr = withUnsafeMutablePointer(to: &vmStat) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+                host_statistics64(Self.hostPort, HOST_VM_INFO64, $0, &vmCount)
+            }
+        }
+        if vmKr == KERN_SUCCESS && Self.totalRamBytes > 0 {
+            let internalPages = UInt64(vmStat.internal_page_count)
+            let purgeablePages = min(internalPages, UInt64(vmStat.purgeable_count))
+            let appPages = internalPages > 0 ? (internalPages - purgeablePages) : UInt64(vmStat.active_count)
+            let usedPages = appPages + UInt64(vmStat.wire_count) + UInt64(vmStat.compressor_page_count)
+            let usedBytes = min(Self.totalRamBytes, usedPages * Self.pageSizeBytes)
+            ramPct = min(100.0, max(0.0, Double(usedBytes) * 100.0 / Double(Self.totalRamBytes)))
+            lastUsedRamGb = Double(usedBytes) / 1_073_741_824.0
+            lastTotalRamGb = Double(Self.totalRamBytes) / 1_073_741_824.0
+            Self.pushSample(&ramSamples, ramPct)
+        }
+
+        let avgCpu: Double
+        let peakCpu: Double
+        if cpuSamples.isEmpty {
+            avgCpu = lastCpuPct
+            peakCpu = lastCpuPct
+        } else {
+            avgCpu = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+            peakCpu = cpuSamples.max() ?? lastCpuPct
+        }
+        let cpuDetail = "avg \(Int(avgCpu.rounded()))% - peak \(Int(peakCpu.rounded()))%"
+        let ramDetail = String(format: "%.1f / %.1f GB", lastUsedRamGb, lastTotalRamGb)
+
+        let wCpu = UsageWindow(
+            key: "sys_cpu", short: "CPU", long: "CPU", percent: lastCpuPct, resets: nil,
+            detail: cpuDetail, history: Self.buildPlotArray(cpuSamples, fallback: lastCpuPct))
+        let wRam = UsageWindow(
+            key: "sys_ram", short: "RAM", long: "RAM", percent: ramPct, resets: nil,
+            detail: ramDetail, history: Self.buildPlotArray(ramSamples, fallback: ramPct))
+        return Snapshot(windows: [wCpu, wRam], fetched: Date())
+    }
+}
+
 // MARK: - Helpers
 
 let bgColor = NSColor(srgbRed: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 236 / 255)
@@ -1169,6 +1313,8 @@ let accentColor = NSColor(srgbRed: 217 / 255, green: 119 / 255, blue: 87 / 255, 
 let claudeTint = NSColor(srgbRed: 217 / 255, green: 119 / 255, blue: 87 / 255, alpha: 34 / 255)
 let agyAccent = NSColor(srgbRed: 52 / 255, green: 199 / 255, blue: 123 / 255, alpha: 1)
 let agyTint = NSColor(srgbRed: 52 / 255, green: 168 / 255, blue: 83 / 255, alpha: 30 / 255)
+let sysAccent = NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+let sysTint = NSColor(srgbRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 28 / 255)
 let green = NSColor(srgbRed: 74 / 255, green: 222 / 255, blue: 128 / 255, alpha: 1)
 let amber = NSColor(srgbRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1)
 let red = NSColor(srgbRed: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 1)
@@ -1284,6 +1430,102 @@ func drawProviderIcon(_ img: NSImage?, cx: CGFloat, cy: CGFloat, size: CGFloat, 
     ctx?.imageInterpolation = oldInterp
 }
 
+func drawSystemIcon(cx: CGFloat, cy: CGFloat, size: CGFloat, alpha: CGFloat) {
+    let col = sysAccent.withAlphaComponent(alpha)
+    let body = size * 0.58
+    let half = body / 2
+    let outer = size * 0.44
+    let pinOff = size * 0.14
+    let strokeW = max(1.1, size * 0.095)
+
+    let pins = NSBezierPath()
+    pins.lineWidth = strokeW
+    pins.lineCapStyle = .round
+    pins.move(to: NSPoint(x: cx - pinOff, y: cy - half)); pins.line(to: NSPoint(x: cx - pinOff, y: cy - outer))
+    pins.move(to: NSPoint(x: cx + pinOff, y: cy - half)); pins.line(to: NSPoint(x: cx + pinOff, y: cy - outer))
+    pins.move(to: NSPoint(x: cx - pinOff, y: cy + half)); pins.line(to: NSPoint(x: cx - pinOff, y: cy + outer))
+    pins.move(to: NSPoint(x: cx + pinOff, y: cy + half)); pins.line(to: NSPoint(x: cx + pinOff, y: cy + outer))
+    pins.move(to: NSPoint(x: cx - half, y: cy - pinOff)); pins.line(to: NSPoint(x: cx - outer, y: cy - pinOff))
+    pins.move(to: NSPoint(x: cx - half, y: cy + pinOff)); pins.line(to: NSPoint(x: cx - outer, y: cy + pinOff))
+    pins.move(to: NSPoint(x: cx + half, y: cy - pinOff)); pins.line(to: NSPoint(x: cx + outer, y: cy - pinOff))
+    pins.move(to: NSPoint(x: cx + half, y: cy + pinOff)); pins.line(to: NSPoint(x: cx + outer, y: cy + pinOff))
+    col.setStroke()
+    pins.stroke()
+
+    let bodyRect = NSRect(x: cx - half, y: cy - half, width: body, height: body)
+    let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: size * 0.13, yRadius: size * 0.13)
+    bodyPath.lineWidth = strokeW
+    bodyPath.stroke()
+
+    let core = size * 0.22
+    col.setFill()
+    NSBezierPath(rect: NSRect(x: cx - core / 2, y: cy - core / 2, width: core, height: core)).fill()
+}
+
+func drawSparkline(gx: CGFloat, gy: CGFloat, gw: CGFloat, gh: CGFloat, history: [Double], lineColor: NSColor, alpha: CGFloat, scale s: CGFloat) {
+    let gr = min(3.5 * s, gh / 2)
+    let rect = NSRect(x: gx, y: gy, width: gw, height: gh)
+    let gp = NSBezierPath(roundedRect: rect, xRadius: gr, yRadius: gr)
+
+    NSColor(srgbRed: 11 / 255, green: 11 / 255, blue: 13 / 255, alpha: alpha * 210 / 255).setFill()
+    gp.fill()
+
+    NSGraphicsContext.saveGraphicsState()
+    gp.addClip()
+
+    let grid = NSBezierPath()
+    grid.move(to: NSPoint(x: gx + 1, y: gy + gh * 0.5))
+    grid.line(to: NSPoint(x: gx + gw - 1, y: gy + gh * 0.5))
+    grid.lineWidth = 1
+    NSColor(white: 1, alpha: alpha * 22 / 255).setStroke()
+    grid.stroke()
+
+    if !history.isEmpty {
+        let n = history.count == 1 ? 2 : history.count
+        let plotL = gx + 1
+        let plotR = gx + gw - 1
+        let plotT = gy + 2 * s
+        let plotB = gy + gh - 1.5 * s
+        let plotH = max(1, plotB - plotT)
+
+        var pts: [NSPoint] = []
+        pts.reserveCapacity(n)
+        for k in 0..<n {
+            let v = history.count == 1 ? history[0] : history[k]
+            let frac = CGFloat(max(0.0, min(1.0, v / 100.0)))
+            let px = plotL + (plotR - plotL) * CGFloat(k) / CGFloat(n - 1)
+            let py = plotB - frac * plotH
+            pts.append(NSPoint(x: px, y: py))
+        }
+
+        let area = NSBezierPath()
+        area.move(to: NSPoint(x: plotL, y: gy + gh))
+        for pt in pts { area.line(to: pt) }
+        area.line(to: NSPoint(x: plotR, y: gy + gh))
+        area.close()
+        if let grad = NSGradient(
+            starting: lineColor.withAlphaComponent(alpha * 96 / 255),
+            ending: lineColor.withAlphaComponent(alpha * 14 / 255)) {
+            grad.draw(in: area, angle: 90)
+        }
+
+        let curve = NSBezierPath()
+        curve.move(to: pts[0])
+        for k in 1..<pts.count { curve.line(to: pts[k]) }
+        curve.lineWidth = max(1.15, 1.3 * s)
+        curve.lineJoinStyle = .round
+        curve.lineCapStyle = .round
+        lineColor.withAlphaComponent(alpha).setStroke()
+        curve.stroke()
+    }
+
+    NSGraphicsContext.restoreGraphicsState()
+
+    NSColor(srgbRed: 72 / 255, green: 72 / 255, blue: 80 / 255, alpha: alpha * 145 / 255).setStroke()
+    gp.lineWidth = 1
+    gp.stroke()
+}
+
 // MARK: - Island view
 
 struct RowBand {
@@ -1301,41 +1543,61 @@ final class IslandView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private func steppedPath(w0: CGFloat, w1: CGFloat, H: CGFloat, splitH: CGFloat, radius: CGFloat) -> NSBezierPath {
+    private func steppedPath(bands: [RowBand], H: CGFloat, radius: CGFloat) -> NSBezierPath {
         let p = NSBezierPath()
+        let n = bands.count
         let left: CGFloat = 0.5, top: CGFloat = 0.5, bottom: CGFloat = H - 0.5
-        let right0 = w0 - 0.5, right1 = w1 - 0.5
-        if w0 > w1 {
-            let yMid = round(splitH) - 0.5
-            let r = min(radius, min(yMid - top, bottom - yMid) / 2, right0 - right1)
-            p.move(to: NSPoint(x: left, y: yMid))
-            p.appendArc(from: NSPoint(x: left, y: top), to: NSPoint(x: right0, y: top), radius: r)
-            p.appendArc(from: NSPoint(x: right0, y: top), to: NSPoint(x: right0, y: yMid), radius: r)
-            p.appendArc(from: NSPoint(x: right0, y: yMid), to: NSPoint(x: right1, y: yMid), radius: r)
-            p.line(to: NSPoint(x: right1, y: yMid))
-            p.appendArc(from: NSPoint(x: right1, y: bottom), to: NSPoint(x: left, y: bottom), radius: r)
-            p.appendArc(from: NSPoint(x: left, y: bottom), to: NSPoint(x: left, y: yMid), radius: r)
-            p.close()
-        } else {
-            let yMid = round(splitH) + 0.5
-            let r = min(radius, min(yMid - top, bottom - yMid) / 2, right1 - right0)
-            p.move(to: NSPoint(x: left, y: yMid))
-            p.appendArc(from: NSPoint(x: left, y: top), to: NSPoint(x: right0, y: top), radius: r)
-            p.appendArc(from: NSPoint(x: right0, y: top), to: NSPoint(x: right0, y: yMid), radius: r)
-            p.line(to: NSPoint(x: right0, y: yMid))
-            p.appendArc(from: NSPoint(x: right1, y: yMid), to: NSPoint(x: right1, y: bottom), radius: r)
-            p.appendArc(from: NSPoint(x: right1, y: bottom), to: NSPoint(x: left, y: bottom), radius: r)
-            p.appendArc(from: NSPoint(x: left, y: bottom), to: NSPoint(x: left, y: yMid), radius: r)
-            p.close()
+        let right = bands.map { $0.rect.width - 0.5 }
+        var ySplit = [CGFloat](repeating: 0, count: max(0, n - 1))
+        for i in 0..<(n - 1) {
+            let rawSplit = round(bands[i].rect.maxY)
+            if right[i] > right[i + 1] { ySplit[i] = rawSplit - 0.5 }
+            else if right[i] < right[i + 1] { ySplit[i] = rawSplit + 0.5 }
+            else { ySplit[i] = rawSplit }
         }
+
+        let rTL = min(radius, min((bottom - top) / 2, (right[0] - left) / 2))
+        let rBL = min(radius, min((bottom - top) / 2, (right[n - 1] - left) / 2))
+        p.move(to: NSPoint(x: left, y: top + rTL))
+        p.appendArc(from: NSPoint(x: left, y: top), to: NSPoint(x: right[0], y: top), radius: rTL)
+
+        for i in 0..<n {
+            let yStart = i == 0 ? top : ySplit[i - 1]
+            let yEnd = i == n - 1 ? bottom : ySplit[i]
+            let availH = max(2, yEnd - yStart)
+
+            var rTop: CGFloat = 0
+            if i == 0 { rTop = min(radius, min(availH / 2, (right[0] - left) / 2)) }
+            else if right[i] > right[i - 1] { rTop = min(radius, min(availH / 2, right[i] - right[i - 1])) }
+
+            var rBot: CGFloat = 0
+            if i == n - 1 { rBot = min(radius, min(availH / 2, (right[n - 1] - left) / 2)) }
+            else if right[i] > right[i + 1] { rBot = min(radius, min(availH / 2, right[i] - right[i + 1])) }
+
+            if rTop > 0.5 {
+                p.appendArc(from: NSPoint(x: right[i], y: yStart), to: NSPoint(x: right[i], y: yEnd), radius: rTop)
+            }
+            if rBot > 0.5 {
+                let nextX = i < n - 1 ? right[i + 1] : left
+                p.appendArc(from: NSPoint(x: right[i], y: yEnd), to: NSPoint(x: nextX, y: yEnd), radius: rBot)
+                if i < n - 1 {
+                    p.line(to: NSPoint(x: right[i + 1], y: yEnd))
+                }
+            } else {
+                p.line(to: NSPoint(x: right[i], y: yEnd))
+            }
+        }
+
+        p.appendArc(from: NSPoint(x: left, y: bottom), to: NSPoint(x: left, y: top), radius: rBL)
+        p.close()
         return p
     }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.set()
         bounds.fill(using: .copy)
-        let p: NSBezierPath = (stepped && bands.count == 2)
-            ? steppedPath(w0: bands[0].rect.width, w1: bands[1].rect.width, H: bounds.height, splitH: bands[0].rect.height, radius: radius)
+        let p: NSBezierPath = (stepped && bands.count >= 2)
+            ? steppedPath(bands: bands, H: bounds.height, radius: radius)
             : NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         bgColor.setFill()
         p.fill()
@@ -1347,14 +1609,16 @@ final class IslandView: NSView {
             band.rect.fill(using: .sourceOver)
         }
         if bands.count > 1 {
-            let splitY = round(bands[0].rect.maxY) + 0.5
-            let seamW = min(bands[0].rect.width, bands[1].rect.width) - 0.5
-            let seam = NSBezierPath()
-            seam.move(to: NSPoint(x: 0.5, y: splitY))
-            seam.line(to: NSPoint(x: seamW, y: splitY))
             dividerColor.setStroke()
-            seam.lineWidth = 1
-            seam.stroke()
+            for bi in 0..<(bands.count - 1) {
+                let splitY = round(bands[bi].rect.maxY) + (bands[bi].rect.width > bands[bi + 1].rect.width ? -0.5 : 0.5)
+                let seamW = min(bands[bi].rect.width, bands[bi + 1].rect.width) - 0.5
+                let seam = NSBezierPath()
+                seam.move(to: NSPoint(x: 0.5, y: splitY))
+                seam.line(to: NSPoint(x: seamW, y: splitY))
+                seam.lineWidth = 1
+                seam.stroke()
+            }
         }
         NSGraphicsContext.restoreGraphicsState()
 
@@ -1387,6 +1651,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var claudeState = UsageState(profile: .claude)
     var agyState = UsageState(profile: .antigravity)
+    var systemState = UsageState(profile: .system)
+    let sysMetrics = SystemMetrics()
     var hovered = false
     var hoverTicks = 0
     var dragging = false
@@ -1400,6 +1666,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var agyTask: Task<Void, Never>?
     var claudePollTimer: Timer?
     var agyPollTimer: Timer?
+    var sysTimer: Timer?
     var uiTimer: Timer?
     var hoverTimer: Timer?
     var credDebounceTimer: Timer?
@@ -1408,7 +1675,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var fileSource: DispatchSourceFileSystemObject?
 
     private func providerEnabled(_ id: ProviderId) -> Bool {
-        id == .antigravity ? st.effectiveShowAntigravity() : st.showClaude
+        switch id {
+        case .claude: return st.showClaude
+        case .antigravity: return st.effectiveShowAntigravity()
+        case .system: return st.showSystem
+        }
+    }
+
+    private func orderedProviderIds() -> [ProviderId] {
+        if st.topProvider == "Antigravity" { return [.antigravity, .claude, .system] }
+        if st.topProvider == "System" { return [.system, .claude, .antigravity] }
+        return [.claude, .antigravity, .system]
+    }
+
+    private func startSystemTimer(initialDelay: TimeInterval = 0.25) {
+        sysTimer?.invalidate()
+        let first = Timer(timeInterval: initialDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.claudeState.shuttingDown, self.providerEnabled(.system) else { return }
+                self.sampleSystemNow()
+                let rep = Timer(timeInterval: 2.0, target: self, selector: #selector(self.sysTick), userInfo: nil, repeats: true)
+                RunLoop.main.add(rep, forMode: .common)
+                self.sysTimer = rep
+            }
+        }
+        RunLoop.main.add(first, forMode: .common)
+        sysTimer = first
+    }
+
+    @objc func sysTick() {
+        guard !claudeState.shuttingDown, providerEnabled(.system) else {
+            sysTimer?.invalidate()
+            sysTimer = nil
+            return
+        }
+        sampleSystemNow()
+    }
+
+    private func sampleSystemNow() {
+        systemState.snapshot = sysMetrics.sample()
+        systemState.phase = .healthy
+        render()
+        updateStatusItem()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1434,6 +1742,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         claudeState.snapshot = SnapshotCache.load(.claude)
         agyState.snapshot = SnapshotCache.load(.antigravity)
+        sysMetrics.primeCpuBaseline()
+        systemState.snapshot = sysMetrics.sample()
+        systemState.phase = .healthy
 
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -1469,6 +1780,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if providerEnabled(.antigravity) {
             applyEffects(.antigravity, UsageStateMachine.onAppLaunched(&agyState, nowUtc: now))
         }
+        if providerEnabled(.system) {
+            startSystemTimer(initialDelay: 0.25)
+        }
 
         let ui = Timer(timeInterval: 30, target: self, selector: #selector(uiTick), userInfo: nil, repeats: true)
         RunLoop.main.add(ui, forMode: .common)
@@ -1496,6 +1810,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if providerEnabled(.antigravity) {
             applyEffects(.antigravity, UsageStateMachine.onManualRefresh(&agyState, nowUtc: now))
         }
+        if providerEnabled(.system) {
+            sampleSystemNow()
+        }
     }
 
     @objc func onWake() {
@@ -1505,6 +1822,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if providerEnabled(.antigravity) {
             applyEffects(.antigravity, UsageStateMachine.onSystemWake(&agyState, nowUtc: now, refreshSeconds: st.refreshSeconds))
+        }
+        if providerEnabled(.system) {
+            sysMetrics.resetCpuBaseline()
+            sysMetrics.primeCpuBaseline()
+            startSystemTimer(initialDelay: 0.25)
         }
     }
 
@@ -1640,6 +1962,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if fx.stopAllTimers {
             claudePollTimer?.invalidate(); claudePollTimer = nil
             agyPollTimer?.invalidate(); agyPollTimer = nil
+            sysTimer?.invalidate(); sysTimer = nil
             uiTimer?.invalidate(); uiTimer = nil
             hoverTimer?.invalidate(); hoverTimer = nil
             credDebounceTimer?.invalidate(); credDebounceTimer = nil
@@ -1664,6 +1987,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func visibleWindows(_ stState: UsageState) -> [UsageWindow] {
         guard let snap = stState.snapshot else { return [] }
+        if stState.profile.id == .system {
+            return snap.windows.filter { w in
+                if w.key == "sys_cpu" { return st.showCpu }
+                if w.key == "sys_ram" { return st.showRam }
+                return false
+            }
+        }
         return snap.windows.filter { w in
             switch w.key {
             case "five_hour": return st.showSession
@@ -1678,6 +2008,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var scale: CGFloat { CGFloat(st.sizePercent) / 100.0 }
 
     private func providerLimitReached(_ stState: UsageState, _ nowUtc: Date) -> (Bool, Date?) {
+        if stState.profile.id == .system { return (false, nil) }
         guard st.hideWhenLimitReached else { return (false, nil) }
         let wins = visibleWindows(stState)
         if wins.isEmpty { return (false, nil) }
@@ -1696,12 +2027,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func activeVisibleRows(_ nowUtc: Date) -> (rows: [UsageState], allHidden: Bool, nextReset: Date?) {
         var enabled: [UsageState] = []
-        if st.topProvider == "Antigravity" {
-            if providerEnabled(.antigravity) { enabled.append(agyState) }
-            if providerEnabled(.claude) { enabled.append(claudeState) }
-        } else {
-            if providerEnabled(.claude) { enabled.append(claudeState) }
-            if providerEnabled(.antigravity) { enabled.append(agyState) }
+        for pid in orderedProviderIds() where providerEnabled(pid) {
+            switch pid {
+            case .claude: enabled.append(claudeState)
+            case .antigravity: enabled.append(agyState)
+            case .system: enabled.append(systemState)
+            }
         }
         var visible: [UsageState] = []
         var hiddenCount = 0
@@ -1734,6 +2065,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var pctW: CGFloat = 0
         var subW: CGFloat = 0
         var cdW: CGFloat = 0
+        var hasGraph: Bool = false
+        var history: [Double]? = nil
     }
 
     func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
@@ -1772,6 +2105,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let gap: CGFloat = (island ? 14 : 12) * s
             let bw: CGFloat = 34 * s, bh: CGFloat = 5 * s
+            let gw: CGFloat = 48 * s, gh: CGFloat = 16 * s
             let nowUtc = Date()
             let rowWins = rows.map { visibleWindows($0) }
             let maxCols = rowWins.map { $0.count }.max() ?? 0
@@ -1782,6 +2116,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var emptyMsgW = [CGFloat](repeating: 0, count: rows.count)
             var staleBadgeW = [CGFloat](repeating: 0, count: rows.count)
             var colLabelW = [CGFloat](repeating: 0, count: maxCols)
+            var colVisualW = [CGFloat](repeating: 0, count: maxCols)
             var colPctW = [CGFloat](repeating: 0, count: maxCols)
             var colSubW = [CGFloat](repeating: 0, count: maxCols)
             var colHasCd = [Bool](repeating: false, count: maxCols)
@@ -1820,9 +2155,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         cell.label = countdownText ?? w.short
                         cell.labelW = width(cell.label, fLabel)
                         colLabelW[i] = max(colLabelW[i], cell.labelW)
+                        if let hist = w.history, !hist.isEmpty, st.showSystemGraphs {
+                            cell.hasGraph = true
+                            cell.history = hist
+                        }
+                        colVisualW[i] = max(colVisualW[i], cell.hasGraph ? gw : bw)
                         if rowExpanded {
                             var sub: String
-                            if let r = w.resets {
+                            if let detail = w.detail, !detail.isEmpty {
+                                sub = detail
+                            } else if let r = w.resets {
                                 if w.key == "five_hour" {
                                     sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
                                 } else {
@@ -1831,7 +2173,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             } else {
                                 sub = w.long
                             }
-                            if w.key != "five_hour" && w.key != "seven_day" {
+                            if w.detail == nil && w.key != "five_hour" && w.key != "seven_day" {
                                 sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
                             }
                             cell.sub = sub
@@ -1853,7 +2195,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var colItemW = [CGFloat](repeating: 0, count: maxCols)
             for i in 0..<maxCols {
                 if island {
-                    colItemW[i] = max(colLabelW[i] + 6 * s + bw + 6 * s + colPctW[i], colSubW[i])
+                    let vw = colVisualW[i] > 0 ? colVisualW[i] : bw
+                    colVisualW[i] = vw
+                    colItemW[i] = max(colLabelW[i] + 6 * s + vw + 6 * s + colPctW[i], colSubW[i])
                 } else {
                     colItemW[i] = (colHasCd[i] ? colLabelW[i] + 5 * s : 0) + colPctW[i]
                 }
@@ -1879,10 +2223,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 maxAlignedW = max(maxAlignedW, alignedRowW[ri])
             }
 
-            maxRowWidth = maxAlignedW
-            let totalW = ceil(max(maxRowWidth, singleH))
             let baseRadius: CGFloat = (rows.count > 1 ? 11 : 15) * s
-            stepped = rows.count == 2 && abs(ceil(alignedRowW[0]) - ceil(alignedRowW[1])) >= ceil(baseRadius)
+            let snapThresh = ceil(baseRadius)
+            var rowW = alignedRowW.map { ceil($0) }
+            for _ in 0..<rows.count {
+                for a in rows.indices {
+                    for b in rows.indices where rowW[a] < rowW[b] && (rowW[b] - rowW[a]) < snapThresh {
+                        rowW[a] = rowW[b]
+                    }
+                }
+            }
+            let totalW = max(rowW.max() ?? singleH, ceil(singleH))
+            maxRowWidth = totalW
+            stepped = rows.count > 1 && rowW.contains { $0 != totalW }
 
             for (ri, rowState) in rows.enumerated() {
                 let wins = rowWins[ri]
@@ -1898,16 +2251,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let alpha: CGFloat = quiet ? 115 / 255 : 1
                 let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
 
-                let bandW = stepped ? ceil(alignedRowW[ri]) : totalW
-                let isAgy = rowState.profile.id == .antigravity
-                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: isAgy ? agyTint : claudeTint))
+                let bandW = stepped ? rowW[ri] : totalW
+                let pid = rowState.profile.id
+                let bandTint: NSColor = (pid == .antigravity) ? agyTint : (pid == .system ? sysTint : claudeTint)
+                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: bandTint))
 
                 var x = padX
                 let icx = x + iconSize / 2
                 let icy = cy1
                 let iconAlpha = alpha
                 ops.append {
-                    drawProviderIcon(isAgy ? agyIconImg : claudeIconImg, cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
+                    if pid == .system {
+                        drawSystemIcon(cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
+                    } else {
+                        drawProviderIcon(pid == .antigravity ? agyIconImg : claudeIconImg, cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
+                    }
                 }
                 x += iconSize + iconGap
 
@@ -1923,17 +2281,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         if island {
                             let label = cell.label
                             let pw = cell.pctW
+                            let vw = colVisualW[i]
                             let bx = x + colLabelW[i] + 6 * s
-                            let px = bx + bw + 6 * s + (colPctW[i] - pw)
+                            let px = bx + vw + 6 * s + (colPctW[i] - pw)
                             let frac = cell.frac
+                            let baseCol = colorFor(cell.percent)
                             ops.append(text(label, fLabel, dim, x, cy1))
-                            ops.append {
-                                track.setFill()
-                                NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: bw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
-                                if frac > 0 {
-                                    c.setFill()
-                                    let fw = max(bh, bw * frac)
-                                    NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: fw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
+                            if cell.hasGraph, let hist = cell.history {
+                                ops.append {
+                                    drawSparkline(gx: bx, gy: cy1 - gh / 2, gw: vw, gh: gh, history: hist, lineColor: baseCol, alpha: alpha, scale: s)
+                                }
+                            } else {
+                                ops.append {
+                                    track.setFill()
+                                    NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: vw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
+                                    if frac > 0 {
+                                        c.setFill()
+                                        let fw = max(bh, vw * frac)
+                                        NSBezierPath(roundedRect: NSRect(x: bx, y: cy1 - bh / 2, width: fw, height: bh), xRadius: bh / 2, yRadius: bh / 2).fill()
+                                    }
                                 }
                             }
                             ops.append(text(cell.pct, fPct, c, px, cy1))
@@ -2157,16 +2523,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? stState.snapshot?.windows.first(where: { $0.key == "seven_day" })
     }
 
+    private func formatSystemTip() -> [String] {
+        var lines = ["System"]
+        if st.showCpu, let cpu = systemState.snapshot?.windows.first(where: { $0.key == "sys_cpu" }) {
+            let det = cpu.detail.map { " (\($0))" } ?? ""
+            lines.append("CPU: \(pctText(cpu.percent))\(det)")
+        }
+        if st.showRam, let ram = systemState.snapshot?.windows.first(where: { $0.key == "sys_ram" }) {
+            let det = ram.detail.map { " (\($0))" } ?? ""
+            lines.append("RAM: \(pctText(ram.percent))\(det)")
+        }
+        return lines
+    }
+
     func updateStatusItem() {
         guard !claudeState.shuttingDown, let button = statusItem?.button else { return }
         let nowUtc = Date()
         let showC = providerEnabled(.claude)
         let showA = providerEnabled(.antigravity)
+        let showS = providerEnabled(.system)
 
         let cSession = showC ? primaryWindow(claudeState) : nil
         let aSession = showA ? primaryWindow(agyState) : nil
         let cPct = cSession.map { effectivePercent($0, nowUtc) }
         let aPct = aSession.map { effectivePercent($0, nowUtc) }
+        let cpuWin = (showS && st.showCpu) ? systemState.snapshot?.windows.first(where: { $0.key == "sys_cpu" }) : nil
+        let ramWin = (showS && st.showRam) ? systemState.snapshot?.windows.first(where: { $0.key == "sys_ram" }) : nil
+        let cpuPct = cpuWin?.percent
+        let ramPct = ramWin?.percent
         let showStaleDot = (showC && claudeState.snapshot != nil && claudeState.errorBadge != nil) ||
                            (showA && agyState.snapshot != nil && agyState.errorBadge != nil)
 
@@ -2226,7 +2610,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     amber.setFill()
                     NSBezierPath(ovalIn: NSRect(x: 11, y: 0.5, width: 4.5, height: 4.5)).fill()
                 }
-            } else {
+            } else if showC || showA {
                 let single = showA ? self.agyState : self.claudeState
                 let singlePct = showA ? aPct : cPct
                 let hasError = single.errorMessage != nil
@@ -2249,10 +2633,63 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         NSBezierPath(ovalIn: NSRect(x: 10.5, y: 0.5, width: 5, height: 5)).fill()
                     }
                 } else {
-                    let dotColor: NSColor = (!showC && !showA) ? dimColor : (hasError ? amber : (showA ? agyAccent : accentColor))
+                    let dotColor: NSColor = hasError ? amber : (showA ? agyAccent : accentColor)
                     dotColor.setFill()
                     NSBezierPath(ovalIn: NSRect(x: 5.5, y: 5.5, width: 5, height: 5)).fill()
                 }
+            } else if showS && (cpuPct != nil || ramPct != nil) {
+                if let cp = cpuPct, let rp = ramPct {
+                    let outer = NSBezierPath(ovalIn: r.insetBy(dx: 1.75, dy: 1.75))
+                    outer.lineWidth = 2.0
+                    NSColor.tertiaryLabelColor.setStroke()
+                    outer.stroke()
+
+                    let inner = NSBezierPath(ovalIn: r.insetBy(dx: 4.75, dy: 4.75))
+                    inner.lineWidth = 1.8
+                    NSColor.tertiaryLabelColor.setStroke()
+                    inner.stroke()
+
+                    if cp > 0 {
+                        let sweep = CGFloat(max(8, min(100, cp) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: 6.25, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 2.0
+                        arc.lineCapStyle = .round
+                        colorFor(cp).setStroke()
+                        arc.stroke()
+                    }
+                    if rp > 0 {
+                        let sweep = CGFloat(max(8, min(100, rp) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: 3.25, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 1.8
+                        arc.lineCapStyle = .round
+                        colorFor(rp).setStroke()
+                        arc.stroke()
+                    }
+                } else {
+                    let pct = cpuPct ?? ramPct ?? 0
+                    let ring = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
+                    ring.lineWidth = 2.5
+                    NSColor.tertiaryLabelColor.setStroke()
+                    ring.stroke()
+                    if pct > 0 {
+                        let sweep = CGFloat(max(8, min(100, pct) * 3.6))
+                        let arc = NSBezierPath()
+                        arc.appendArc(withCenter: center, radius: r.width / 2 - 2, startAngle: 90, endAngle: 90 - sweep, clockwise: true)
+                        arc.lineWidth = 2.5
+                        arc.lineCapStyle = .round
+                        colorFor(pct).setStroke()
+                        arc.stroke()
+                    }
+                }
+            } else {
+                let ring = NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2))
+                ring.lineWidth = 2.5
+                NSColor.tertiaryLabelColor.setStroke()
+                ring.stroke()
+                (showS ? sysAccent : dimColor).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 5.5, y: 5.5, width: 5, height: 5)).fill()
             }
             return true
         }
@@ -2266,19 +2703,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.title = cPct.map { " " + pctText($0) } ?? ""
         } else if showA {
             button.title = aPct.map { " " + pctText($0) } ?? ""
+        } else if showS {
+            if let cp = cpuPct, let rp = ramPct {
+                button.title = " \(pctText(cp)) · \(pctText(rp))"
+            } else if let cp = cpuPct {
+                button.title = " " + pctText(cp)
+            } else if let rp = ramPct {
+                button.title = " " + pctText(rp)
+            } else {
+                button.title = ""
+            }
         } else {
             button.title = ""
         }
 
         var sections: [String] = []
-        let orderedProviders: [ProviderId] = st.topProvider == "Antigravity" ? [.antigravity, .claude] : [.claude, .antigravity]
-        for pid in orderedProviders {
+        for pid in orderedProviderIds() {
             if pid == .claude && showC {
                 let lines = formatProviderTip("Claude", claudeState, nowUtc)
                 sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Claude: loading")
             } else if pid == .antigravity && showA {
                 let lines = formatProviderTip("Antigravity (agy)", agyState, nowUtc)
                 sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "Antigravity (agy): loading")
+            } else if pid == .system && showS {
+                let lines = formatSystemTip()
+                sections.append(lines.count > 1 ? lines.joined(separator: "\n") : "System: hidden")
             }
         }
         button.toolTip = sections.isEmpty ? "Claude Usage Island (no providers shown)" : sections.joined(separator: "\n\n")
@@ -2287,6 +2736,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: menu
 
     private func formatProviderMenuStatus(_ stState: UsageState, _ nowUtc: Date) -> String {
+        if stState.profile.id == .system {
+            let cpu = stState.snapshot?.windows.first(where: { $0.key == "sys_cpu" })
+            let ram = stState.snapshot?.windows.first(where: { $0.key == "sys_ram" })
+            var parts: [String] = []
+            if let c = cpu { parts.append("CPU \(pctText(c.percent))") }
+            if let r = ram {
+                let det = r.detail.map { " (\($0))" } ?? ""
+                parts.append("RAM \(pctText(r.percent))\(det)")
+            }
+            return parts.isEmpty ? "System: sampling..." : "System: " + parts.joined(separator: ", ")
+        }
         var status: String
         if let snap = stState.snapshot {
             status = "Updated " + formatAgo(snap.fetched, nowUtc: nowUtc)
@@ -2308,6 +2768,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleProvider(_ id: ProviderId, enable: Bool) {
+        if id == .system {
+            st.showSystem = enable
+            if enable {
+                sysMetrics.resetCpuBaseline()
+                sysMetrics.primeCpuBaseline()
+                systemState.snapshot = sysMetrics.sample()
+                systemState.phase = .healthy
+                startSystemTimer(initialDelay: 0.25)
+            } else {
+                sysTimer?.invalidate()
+                sysTimer = nil
+            }
+            changed()
+            return
+        }
         if id == .claude { st.showClaude = enable }
         else { st.showAntigravity = enable }
         let now = Date()
@@ -2323,20 +2798,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let nowUtc = Date()
         let showC = providerEnabled(.claude)
         let showA = providerEnabled(.antigravity)
+        let showS = providerEnabled(.system)
 
-        let menuProviders: [ProviderId] = st.topProvider == "Antigravity" ? [.antigravity, .claude] : [.claude, .antigravity]
-        for pid in menuProviders {
+        for pid in orderedProviderIds() {
             if pid == .claude && showC {
                 menu.addItem(NSMenuItem(title: formatProviderMenuStatus(claudeState, nowUtc), action: nil, keyEquivalent: ""))
             } else if pid == .antigravity && showA {
                 menu.addItem(NSMenuItem(title: formatProviderMenuStatus(agyState, nowUtc), action: nil, keyEquivalent: ""))
+            } else if pid == .system && showS {
+                menu.addItem(NSMenuItem(title: formatProviderMenuStatus(systemState, nowUtc), action: nil, keyEquivalent: ""))
             }
         }
-        if !showC && !showA {
+        if !showC && !showA && !showS {
             menu.addItem(NSMenuItem(title: "No providers shown", action: nil, keyEquivalent: ""))
         }
 
-        let canRefresh = (showC && !claudeState.isRateLimited(nowUtc)) || (showA && !agyState.isRateLimited(nowUtc))
+        let canRefresh = (showC && !claudeState.isRateLimited(nowUtc)) || (showA && !agyState.isRateLimited(nowUtc)) || showS
         if canRefresh {
             menu.addItem(ActionItem("Refresh now") { [unowned self] in self.refreshNow() })
         } else {
@@ -2356,15 +2833,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(submenu("Show", [
             ActionItem("Claude", checked: showC) { [unowned self] in self.toggleProvider(.claude, enable: !showC) },
             ActionItem("Antigravity (agy)", checked: showA) { [unowned self] in self.toggleProvider(.antigravity, enable: !showA) },
+            ActionItem("System (CPU & RAM)", checked: showS) { [unowned self] in self.toggleProvider(.system, enable: !showS) },
             ActionItem("Antigravity other providers (Claude / GPT)", checked: st.showAgyModels) { [unowned self] in self.st.showAgyModels.toggle(); self.changed() },
             submenu("Top row", [
-                ActionItem("Claude", checked: st.topProvider != "Antigravity") { [unowned self] in self.st.topProvider = "Claude"; self.changed() },
+                ActionItem("Claude", checked: st.topProvider != "Antigravity" && st.topProvider != "System") { [unowned self] in self.st.topProvider = "Claude"; self.changed() },
                 ActionItem("Antigravity (agy)", checked: st.topProvider == "Antigravity") { [unowned self] in self.st.topProvider = "Antigravity"; self.changed() },
+                ActionItem("System (CPU & RAM)", checked: st.topProvider == "System") { [unowned self] in self.st.topProvider = "System"; self.changed() },
             ]),
             .separator(),
             ActionItem("Session limit (5h)", checked: st.showSession) { [unowned self] in self.st.showSession.toggle(); self.changed() },
             ActionItem("Weekly limit (7d)", checked: st.showWeekly) { [unowned self] in self.st.showWeekly.toggle(); self.changed() },
             ActionItem("Claude model-specific weekly limits", checked: st.showModels) { [unowned self] in self.st.showModels.toggle(); self.changed() },
+            .separator(),
+            ActionItem("CPU usage", checked: st.showCpu) { [unowned self] in self.st.showCpu.toggle(); self.changed() },
+            ActionItem("RAM usage", checked: st.showRam) { [unowned self] in self.st.showRam.toggle(); self.changed() },
+            ActionItem("CPU & RAM graphs", checked: st.showSystemGraphs) { [unowned self] in self.st.showSystemGraphs.toggle(); self.changed() },
             .separator(),
             ActionItem("Countdown labels (time until reset)", checked: st.countdownLabels) { [unowned self] in self.st.countdownLabels.toggle(); self.changed() },
             ActionItem("Hide when limits reached", checked: st.hideWhenLimitReached) { [unowned self] in self.st.hideWhenLimitReached.toggle(); self.changed() },
