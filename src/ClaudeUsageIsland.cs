@@ -1650,8 +1650,8 @@ namespace ClaudeUsageIsland
         static readonly Color ClaudeTint = Color.FromArgb(34, 217, 119, 87);
         static readonly Color AgyAccent = Color.FromArgb(255, 52, 199, 123);
         static readonly Color AgyTint = Color.FromArgb(30, 52, 168, 83);
-        static readonly Color SysAccent = Color.FromArgb(255, 56, 189, 248);
-        static readonly Color SysTint = Color.FromArgb(28, 56, 189, 248);
+        static readonly Color SysAccent = Color.FromArgb(255, 249, 168, 212);
+        static readonly Color SysTint = Color.FromArgb(36, 249, 168, 212);
         static readonly Color Green = Color.FromArgb(74, 222, 128);
         static readonly Color Amber = Color.FromArgb(251, 191, 36);
         static readonly Color Red = Color.FromArgb(248, 113, 113);

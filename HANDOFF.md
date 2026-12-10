@@ -12,7 +12,7 @@
   - Caches: `last-usage.txt` / `last-usage-agy.txt` (Windows) and `LastUsage` / `LastUsageAgy` (Mac).
 - **System (CPU & RAM) row:**
   - `ProviderId.System` + `SystemMetrics` sampler (Win32 `GetSystemTimes` + `GlobalMemoryStatusEx` on Windows; Mach `host_statistics(HOST_CPU_LOAD_INFO)` + `host_statistics64(HOST_VM_INFO64)` on macOS, cached `mach_host_self()`), sampling every 2 s (250 ms initial delta) into a 45-sample rolling history for inline CPU & RAM sparkline area graphs (`ShowSystem`, `ShowCpu`, `ShowRam`, `ShowSystemGraphs`, `TopProvider` supports `"System"`).
-  - Sky-blue tint (`#38BDF8` alpha 28) + vector CPU chip icon, unified column visual width (`colVisualW`), N-row stepped contour & multi-seam dividers, hover details (`avg X% - peak Y%` for CPU, `used / total GB` for RAM), never hidden by `HideWhenLimitReached`, and cached Windows tray `HICON` updates.
+  - Light pink tint (`#F9A8D4` alpha 36) + vector CPU chip icon, unified column visual width (`colVisualW`), N-row stepped contour & multi-seam dividers, hover details (`avg X% - peak Y%` for CPU, `used / total GB` for RAM), never hidden by `HideWhenLimitReached`, and cached Windows tray `HICON` updates.
 - **Windows build:** `dist\ClaudeUsageIsland.exe` is built and verified after the final C# edit.
 - **Mac:** CI only (no Mac here). Verified in CI (`47913858088`): compiles with zero warnings, smoke launch, 429/Retry-After mock test (`71.4s`), dual-row test (`Claude` + mock `agy`), expired-login cached render, and `ClaudeUsageIsland-mac.zip` attached to `v1.4.0`. Never run on a real Mac with a real login.
 
