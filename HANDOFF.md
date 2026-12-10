@@ -3,7 +3,7 @@
 **Goal:** a tiny always-on-top pill (Windows + macOS) showing Claude usage limits (5-hour session, 7-day weekly, per-model weekly) from Claude Code's login, plus a second Google Antigravity (`agy`) row. Public repo: https://github.com/jstruv-bot/ClaudeUsageIsland (MIT). User-facing docs: `README.md`; release notes on GitHub Releases.
 
 ## Current state
-- **Branch:** `main`, released as **v1.4.0** (`mac/Info.plist` bumped to `1.4.0`, `ClaudeUsageIsland.exe` attached).
+- **Branch:** `main`, released as **v1.5.0** (`mac/Info.plist` bumped to `1.5.0`, `ClaudeUsageIsland.exe` + `ClaudeUsageIsland-mac.zip` attached).
 - **Antigravity integration:**
   - Dual independent `UsageState` machines (`ProviderProfile.Claude` + `ProviderProfile.Antigravity`) sharing `UsageStateMachine`.
   - `AgyClient` runs `agy usage --output-format json` (`%LOCALAPPDATA%\agy\bin\agy.exe` / `PATH` on Windows; `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `~/.local/bin/agy`, `PATH` on Mac; 20s timeout + cancellation), converts `remaining_fraction` to `% used`, and orders `5h` before `weekly` (extra groups gated by `ShowAgyModels`, off by default).
