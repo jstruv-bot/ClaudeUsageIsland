@@ -26,13 +26,58 @@ namespace ClaudeUsageIsland
     static class Program
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint dwThreadId);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", EntryPoint = "GetUserObjectInformationW", CharSet = CharSet.Unicode)]
+        static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, uint nLength, out uint lpnLengthNeeded);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint RegisterWindowMessage(string lpString);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        public static readonly uint WakeMessage = RegisterWindowMessage("ClaudeUsageIsland_Wake");
+
+        static string SingleInstanceMutexName()
+        {
+            string desk = "Default";
+            try
+            {
+                IntPtr hDesk = GetThreadDesktop(GetCurrentThreadId());
+                if (hDesk != IntPtr.Zero)
+                {
+                    byte[] buf = new byte[256];
+                    uint needed;
+                    if (GetUserObjectInformationW(hDesk, 2 /*UOI_NAME*/, buf, (uint)buf.Length, out needed) && needed >= 2)
+                    {
+                        string raw = Encoding.Unicode.GetString(buf, 0, (int)Math.Min((uint)buf.Length, needed)).TrimEnd('\0');
+                        if (!string.IsNullOrEmpty(raw))
+                        {
+                            StringBuilder sb = new StringBuilder(raw.Length);
+                            for (int i = 0; i < raw.Length; i++)
+                            {
+                                char ch = raw[i];
+                                bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                                sb.Append(ok ? ch : '_');
+                            }
+                            if (sb.Length > 0) desk = sb.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "ClaudeUsageIsland_SingleInstance_" + desk;
+        }
 
         [STAThread]
         static void Main()
         {
             bool created;
-            Mutex mutex = new Mutex(true, "ClaudeUsageIsland_SingleInstance", out created);
-            if (!created) return;
+            Mutex mutex = new Mutex(true, SingleInstanceMutexName(), out created);
+            if (!created)
+            {
+                if (WakeMessage != 0)
+                    PostMessage((IntPtr)0xFFFF /*HWND_BROADCAST*/, WakeMessage, IntPtr.Zero, IntPtr.Zero);
+                return;
+            }
             try { SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
             ServicePointManager.DefaultConnectionLimit = 8;
@@ -3059,6 +3104,13 @@ namespace ClaudeUsageIsland
 
         protected override void WndProc(ref Message m)
         {
+            if (Program.WakeMessage != 0 && (uint)m.Msg == Program.WakeMessage)
+            {
+                Render();
+                KeepOnTop();
+                RefreshNow();
+                return;
+            }
             // Caption right-click (from the drag trick) -> our menu instead of the system menu.
             // The menu only closes on an outside click if our app is in the foreground, and WS_EX_NOACTIVATE prevents that.
             if (m.Msg == 0x7B /*WM_CONTEXTMENU*/) { SetForegroundWindow(Handle); menu.Show(Cursor.Position); return; }

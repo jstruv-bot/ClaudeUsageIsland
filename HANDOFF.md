@@ -36,7 +36,7 @@
 
 ## Gotchas
 - `Form.Bounds`/`Location` are stale for the layered window; use `WindowRect()` (`GetWindowRect`).
-- Kill the app and `WaitForExit()` before building, or csc fails with CS0016 (exe locked).
+- Kill the app and `WaitForExit()` before building, or csc fails with CS0016 (exe locked). Do not leave `ClaudeUsageIsland.exe` running from sandboxed shells (`exebox-*` desktops); the single-instance mutex is scoped per Win32 Desktop (`ClaudeUsageIsland_SingleInstance_<desktop>`), with a `ClaudeUsageIsland_Wake` broadcast on duplicate launch.
 - Screenshots: `SetProcessDPIAware()` + `BitBlt` with `CAPTUREBLT`. `CopyFromScreen` misses layered windows. The display is 1920×1200 at 150%.
 - PowerShell `Get-Content`/`Set-Content` and `gh ... --notes` re-encode UTF-8 (e.g. `→`). Write release notes with the Write tool and pass `--notes-file`.
 - The `gh` token has the `workflow` scope (needed to push `.github/workflows`).
