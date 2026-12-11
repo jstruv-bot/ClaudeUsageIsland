@@ -5,7 +5,7 @@ A tiny always-on-top overlay for **Windows and macOS** that shows your Claude us
 ![Claude Usage Island](docs/screenshot.png)
 
 - **Claude row** (orange tint): 5-hour session (`5h`) and 7-day weekly (`7d`, plus per-model weekly limits when reported)
-- **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): Gemini 5-hour (`5h`) and weekly (`7d`) usage converted to `% used` (optional other providers toggleable in **Show → Antigravity other providers (Claude / GPT)**)
+- **Antigravity row** (Gemini green tint, shown automatically when `agy` is installed): Gemini 5-hour (`5h`) and weekly (`7d`) usage converted to `% used` (**Show → Antigravity other providers (Claude / GPT)** stacks an extra green row downward beneath it, reusing the Claude icon, with its own `5h` / `7d` columns)
 - **System row** (light pink tint): live **CPU** and **RAM** usage percentages with inline rolling sparkline area graphs (sampled every 2 s via native OS counters; hovering shows CPU avg/peak and RAM GB used/total)
 - Bars, graphs, and numbers turn green → amber (50%+) → red (80%+)
 

@@ -179,6 +179,17 @@ enum SnapshotCache {
             guard let k = w["key"] as? String, let sh = w["short"] as? String, let lo = w["long"] as? String,
                   let p = w["percent"] as? Double else { return nil }
             let r = (w["resets"] as? Double).map { Date(timeIntervalSince1970: $0) }
+            if provider == .antigravity && k.hasPrefix("agy_model_") {
+                // Legacy cache from before extra Antigravity groups stacked downward.
+                let kl = k.lowercased(), sl = sh.lowercased()
+                if kl.hasSuffix("-5h") || sl.hasSuffix(" 5h") {
+                    return UsageWindow(key: "agy_extra_1:five_hour", short: "5h", long: "Session (5h)", percent: p, resets: r)
+                }
+                if kl.hasSuffix("-weekly") || sl.hasSuffix(" 7d") {
+                    return UsageWindow(key: "agy_extra_1:seven_day", short: "7d", long: "Weekly", percent: p, resets: r)
+                }
+                return UsageWindow(key: "agy_extra_1:other_" + String(k.dropFirst("agy_model_".count)), short: sh, long: lo, percent: p, resets: r)
+            }
             return UsageWindow(key: k, short: sh, long: lo, percent: p, resets: r)
         }
         return wins.isEmpty ? nil : Snapshot(windows: wins, fetched: Date(timeIntervalSince1970: fetched))
@@ -1055,15 +1066,30 @@ enum AgyClient {
                 let resets = (b["reset_time"] as? String).flatMap { UsageClient.parseDate($0) }
 
                 let key: String, short: String, long: String
-                if isPrimary && winLow == "5h" {
-                    key = "five_hour"; short = "5h"; long = "Session (5h)"
-                } else if isPrimary && winLow == "weekly" {
-                    key = "seven_day"; short = "7d"; long = "Weekly"
+                if isPrimary {
+                    if winLow == "5h" {
+                        key = "five_hour"; short = "5h"; long = "Session (5h)"
+                    } else if winLow == "weekly" {
+                        key = "seven_day"; short = "7d"; long = "Weekly"
+                    } else {
+                        let shortWin = win.isEmpty ? "limit" : win
+                        key = "agy_primary:" + bId
+                        short = shortWin
+                        long = "\(gName) (\(shortWin))"
+                    }
                 } else {
-                    let shortWin = winLow == "5h" ? "5h" : winLow == "weekly" ? "7d" : (win.isEmpty ? "limit" : win)
-                    key = "agy_model_" + bId
-                    short = firstToken(gName) + " " + shortWin
-                    long = "\(gName) (\(shortWin))"
+                    // Extra provider groups (e.g. Claude / GPT) become their own stacked sub-row.
+                    let prefix = "agy_extra_\(oi):"
+                    if winLow == "5h" {
+                        key = prefix + "five_hour"; short = "5h"; long = "Session (5h)"
+                    } else if winLow == "weekly" {
+                        key = prefix + "seven_day"; short = "7d"; long = "Weekly"
+                    } else {
+                        let shortWin = win.isEmpty ? firstToken(gName) : win
+                        key = prefix + "other_" + bId
+                        short = shortWin
+                        long = "\(gName) (\(shortWin))"
+                    }
                 }
                 snap.windows.append(UsageWindow(key: key, short: short, long: long, percent: pct, resets: resets))
             }
@@ -1639,6 +1665,31 @@ final class IslandView: NSView {
     override func rightMouseDown(with event: NSEvent) { controller?.showMenu(event) }
 }
 
+// MARK: - Island rows
+
+func isSessionWindowKey(_ key: String) -> Bool { key == "five_hour" || key.hasSuffix(":five_hour") }
+func isWeeklyWindowKey(_ key: String) -> Bool { key == "seven_day" || key.hasSuffix(":seven_day") }
+
+// Returns "agy_extra_<N>" for keys of an extra Antigravity group, otherwise nil.
+func agyExtraGroupPrefix(_ key: String) -> String? {
+    guard key.hasPrefix("agy_extra_"), let idx = key.firstIndex(of: ":") else { return nil }
+    return String(key[key.startIndex..<idx])
+}
+
+enum RowIconKind {
+    case claude
+    case antigravity
+    case system
+}
+
+struct IslandRow {
+    let state: UsageState
+    let icon: RowIconKind
+    let tint: NSColor
+    let windows: [UsageWindow]
+    var showStaleBadge: Bool
+}
+
 // MARK: - App
 
 @MainActor
@@ -1998,7 +2049,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch w.key {
             case "five_hour": return st.showSession
             case "seven_day": return st.showWeekly
-            default: return stState.profile.id == .antigravity ? st.showAgyModels : st.showModels
+            default: return st.showModels
             }
         }
     }
@@ -2007,10 +2058,54 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var scale: CGFloat { CGFloat(st.sizePercent) / 100.0 }
 
-    private func providerLimitReached(_ stState: UsageState, _ nowUtc: Date) -> (Bool, Date?) {
-        if stState.profile.id == .system { return (false, nil) }
+    private func buildCandidateRows(_ id: ProviderId) -> [IslandRow] {
+        switch id {
+        case .claude:
+            return [IslandRow(state: claudeState, icon: .claude, tint: claudeTint, windows: visibleWindows(claudeState), showStaleBadge: true)]
+        case .system:
+            return [IslandRow(state: systemState, icon: .system, tint: sysTint, windows: visibleWindows(systemState), showStaleBadge: false)]
+        case .antigravity:
+            // Primary (Gemini) row first, then extra provider groups stacked downward.
+            var primary: [UsageWindow] = []
+            var prefixes: [String] = []
+            var groups: [String: [UsageWindow]] = [:]
+            for w in agyState.snapshot?.windows ?? [] {
+                if let pfx = agyExtraGroupPrefix(w.key) {
+                    guard st.showAgyModels else { continue }
+                    let keep: Bool
+                    if isSessionWindowKey(w.key) { keep = st.showSession }
+                    else if isWeeklyWindowKey(w.key) { keep = st.showWeekly }
+                    else { keep = true }
+                    if !keep { continue }
+                    if groups[pfx] == nil { groups[pfx] = []; prefixes.append(pfx) }
+                    groups[pfx]?.append(w)
+                } else if w.key == "five_hour" {
+                    if st.showSession { primary.append(w) }
+                } else if w.key == "seven_day" {
+                    if st.showWeekly { primary.append(w) }
+                } else if st.showSession || st.showWeekly {
+                    primary.append(w)
+                }
+            }
+            var extra: [IslandRow] = []
+            for pfx in prefixes {
+                let wins = groups[pfx] ?? []
+                if wins.isEmpty { continue }
+                extra.append(IslandRow(state: agyState, icon: .claude, tint: agyTint, windows: wins, showStaleBadge: false))
+            }
+            var rows: [IslandRow] = []
+            if !(primary.isEmpty && !extra.isEmpty) {
+                rows.append(IslandRow(state: agyState, icon: .antigravity, tint: agyTint, windows: primary, showStaleBadge: true))
+            }
+            rows.append(contentsOf: extra)
+            return rows
+        }
+    }
+
+    private func rowLimitReached(_ row: IslandRow, _ nowUtc: Date) -> (Bool, Date?) {
+        if row.icon == .system { return (false, nil) }
         guard st.hideWhenLimitReached else { return (false, nil) }
-        let wins = visibleWindows(stState)
+        let wins = row.windows
         if wins.isEmpty { return (false, nil) }
         var reached = false
         var earliestReset: Date? = nil
@@ -2025,33 +2120,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (reached, earliestReset)
     }
 
-    private func activeVisibleRows(_ nowUtc: Date) -> (rows: [UsageState], allHidden: Bool, nextReset: Date?) {
-        var enabled: [UsageState] = []
+    private func activeVisibleRows(_ nowUtc: Date) -> (rows: [IslandRow], allHidden: Bool, nextReset: Date?) {
+        var candidates: [IslandRow] = []
         for pid in orderedProviderIds() where providerEnabled(pid) {
-            switch pid {
-            case .claude: enabled.append(claudeState)
-            case .antigravity: enabled.append(agyState)
-            case .system: enabled.append(systemState)
-            }
+            candidates.append(contentsOf: buildCandidateRows(pid))
         }
-        var visible: [UsageState] = []
+        var visible: [IslandRow] = []
         var hiddenCount = 0
         var nextReset: Date? = nil
-        for s in enabled {
-            let (reached, r) = providerLimitReached(s, nowUtc)
+        for row in candidates {
+            let (reached, r) = rowLimitReached(row, nowUtc)
             if reached {
                 hiddenCount += 1
                 if let r = r, (nextReset == nil || r < nextReset!) { nextReset = r }
             } else {
-                visible.append(s)
+                visible.append(row)
             }
         }
-        let allHidden = !enabled.isEmpty && hiddenCount == enabled.count
+        let allHidden = !candidates.isEmpty && hiddenCount == candidates.count
+        // Show the stale/error badge only once per provider (first visible Antigravity row).
+        var agyBadgeUsed = false
+        for i in visible.indices where visible[i].state.profile.id == .antigravity {
+            if agyBadgeUsed { visible[i].showStaleBadge = false }
+            else { visible[i].showStaleBadge = true; agyBadgeUsed = true }
+        }
         return (visible, allHidden, nextReset)
     }
 
-    private func anyRowHasWindows(_ rows: [UsageState]) -> Bool {
-        rows.contains { !visibleWindows($0).isEmpty }
+    private func anyRowHasWindows(_ rows: [IslandRow]) -> Bool {
+        rows.contains { !$0.windows.isEmpty }
     }
 
     private struct CellLayout {
@@ -2069,7 +2166,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var history: [Double]? = nil
     }
 
-    func layout(rows: [UsageState], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
+    func layout(rows: [IslandRow], expanded: Bool) -> (NSSize, [RowBand], Bool, [() -> Void]) {
         let s = scale
         let island = expanded || st.style == "Island"
         let fLabel = NSFont.systemFont(ofSize: 11 * s)
@@ -2107,7 +2204,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let bw: CGFloat = 34 * s, bh: CGFloat = 5 * s
             let gw: CGFloat = 48 * s, gh: CGFloat = 16 * s
             let nowUtc = Date()
-            let rowWins = rows.map { visibleWindows($0) }
+            let rowWins = rows.map { $0.windows }
             let maxCols = rowWins.map { $0.count }.max() ?? 0
 
             // Single-pass measurement per cell, tracking both column-aligned and natural row widths.
@@ -2121,7 +2218,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var colSubW = [CGFloat](repeating: 0, count: maxCols)
             var colHasCd = [Bool](repeating: false, count: maxCols)
 
-            for (ri, rowState) in rows.enumerated() {
+            for (ri, rowItem) in rows.enumerated() {
+                let rowState = rowItem.state
                 let wins = rowWins[ri]
                 if wins.isEmpty {
                     let msg = rowState.errorMessage ?? (rowState.snapshot == nil ? rowState.profile.loadingMessage : "Nothing selected")
@@ -2131,7 +2229,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 let rowExpanded = expanded && !wins.isEmpty
                 let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
-                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet && rowItem.showStaleBadge
                 if stale, let note = rowState.errorBadge {
                     staleBadgeW[ri] = width(note, fLabel)
                 }
@@ -2142,7 +2240,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let percent = wasReset ? 0 : w.percent
                     let pct = pctText(percent)
                     var countdownText: String? = nil
-                    if st.countdownLabels, w.key == "seven_day", !wasReset, let r = w.resets {
+                    if st.countdownLabels, isWeeklyWindowKey(w.key), !wasReset, let r = w.resets {
                         countdownText = countdown(r)
                     }
                     var cell = CellLayout()
@@ -2165,7 +2263,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             if let detail = w.detail, !detail.isEmpty {
                                 sub = detail
                             } else if let r = w.resets {
-                                if w.key == "five_hour" {
+                                if isSessionWindowKey(w.key) {
                                     sub = r <= nowUtc ? "resets now" : "resets at " + resetTime(r)
                                 } else {
                                     sub = "resets in " + until(r)
@@ -2173,7 +2271,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             } else {
                                 sub = w.long
                             }
-                            if w.detail == nil && w.key != "five_hour" && w.key != "seven_day" {
+                            if w.detail == nil && !isSessionWindowKey(w.key) && !isWeeklyWindowKey(w.key) {
                                 sub = w.long.replacingOccurrences(of: "Weekly ", with: "") + " - " + sub
                             }
                             cell.sub = sub
@@ -2237,7 +2335,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             maxRowWidth = totalW
             stepped = rows.count > 1 && rowW.contains { $0 != totalW }
 
-            for (ri, rowState) in rows.enumerated() {
+            for (ri, rowItem) in rows.enumerated() {
+                let rowState = rowItem.state
                 let wins = rowWins[ri]
                 let rowExpanded = expanded && !wins.isEmpty
                 let rowTop = totalH
@@ -2247,13 +2346,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 // While login is expired, show last numbers dimmed with no badge; menu and menu bar tooltip still say why.
                 let quiet = rowState.phase == .authExpired && rowState.snapshot != nil
-                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet
+                let stale = rowState.snapshot != nil && rowState.errorBadge != nil && !quiet && rowItem.showStaleBadge
                 let alpha: CGFloat = quiet ? 115 / 255 : 1
                 let dim = dimColor.withAlphaComponent(alpha), track = trackColor.withAlphaComponent(alpha)
 
                 let bandW = stepped ? rowW[ri] : totalW
-                let pid = rowState.profile.id
-                let bandTint: NSColor = (pid == .antigravity) ? agyTint : (pid == .system ? sysTint : claudeTint)
+                let iconKind = rowItem.icon
+                let bandTint: NSColor = rowItem.tint
                 bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: bandTint))
 
                 var x = padX
@@ -2261,10 +2360,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let icy = cy1
                 let iconAlpha = alpha
                 ops.append {
-                    if pid == .system {
+                    if iconKind == .system {
                         drawSystemIcon(cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
                     } else {
-                        drawProviderIcon(pid == .antigravity ? agyIconImg : claudeIconImg, cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
+                        drawProviderIcon(iconKind == .antigravity ? agyIconImg : claudeIconImg, cx: icx, cy: icy, size: iconSize, alpha: iconAlpha)
                     }
                 }
                 x += iconSize + iconGap
@@ -2507,6 +2606,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 resetDesc = ""
             }
             lines.append(w.long + ": " + pctText(pct) + resetDesc)
+        }
+        if stState.profile.id == .antigravity && st.showAgyModels {
+            for w in stState.snapshot?.windows ?? [] where agyExtraGroupPrefix(w.key) != nil && (isSessionWindowKey(w.key) || isWeeklyWindowKey(w.key)) {
+                let pct = effectivePercent(w, nowUtc)
+                let resetDesc: String
+                if let r = w.resets, !isReset(w, nowUtc) {
+                    resetDesc = isSessionWindowKey(w.key) ? " (resets " + resetTime(r) + ")" : " (" + until(r) + ")"
+                } else {
+                    resetDesc = ""
+                }
+                lines.append("Claude / GPT " + w.long + ": " + pctText(pct) + resetDesc)
+            }
         }
         if let err = stState.errorMessage {
             var errLine = err

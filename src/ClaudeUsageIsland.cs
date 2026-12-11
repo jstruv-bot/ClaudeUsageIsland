@@ -351,6 +351,22 @@ namespace ClaudeUsageIsland
                     if (p.Length != 5) continue;
                     UsageWindow w = new UsageWindow();
                     w.Key = p[0]; w.Short = p[1]; w.Long = p[2];
+                    if (provider == ProviderId.Antigravity && w.Key != null && w.Key.StartsWith("agy_model_", StringComparison.Ordinal))
+                    {
+                        // Legacy cache from before extra Antigravity groups stacked downward.
+                        if (w.Key.EndsWith("-5h", StringComparison.OrdinalIgnoreCase) || (w.Short != null && w.Short.EndsWith(" 5h", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            w.Key = "agy_extra_1:five_hour"; w.Short = "5h"; w.Long = "Session (5h)";
+                        }
+                        else if (w.Key.EndsWith("-weekly", StringComparison.OrdinalIgnoreCase) || (w.Short != null && w.Short.EndsWith(" 7d", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            w.Key = "agy_extra_1:seven_day"; w.Short = "7d"; w.Long = "Weekly";
+                        }
+                        else
+                        {
+                            w.Key = "agy_extra_1:other_" + w.Key.Substring("agy_model_".Length);
+                        }
+                    }
                     if (!double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out w.Percent)) continue;
                     if (long.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks))
                         w.ResetsUtc = new DateTime(ticks, DateTimeKind.Utc);
@@ -1276,24 +1292,51 @@ namespace ClaudeUsageIsland
                         string bId = (b.ContainsKey("id") && b["id"] is string) ? (string)b["id"] : (gi + "_" + bi);
 
                         UsageWindow u = new UsageWindow();
-                        if (isPrimary && winLow == "5h")
+                        if (isPrimary)
                         {
-                            u.Key = "five_hour";
-                            u.Short = "5h";
-                            u.Long = "Session (5h)";
-                        }
-                        else if (isPrimary && winLow == "weekly")
-                        {
-                            u.Key = "seven_day";
-                            u.Short = "7d";
-                            u.Long = "Weekly";
+                            if (winLow == "5h")
+                            {
+                                u.Key = "five_hour";
+                                u.Short = "5h";
+                                u.Long = "Session (5h)";
+                            }
+                            else if (winLow == "weekly")
+                            {
+                                u.Key = "seven_day";
+                                u.Short = "7d";
+                                u.Long = "Weekly";
+                            }
+                            else
+                            {
+                                string shortWinP = string.IsNullOrEmpty(win) ? "limit" : win;
+                                u.Key = "agy_primary:" + bId;
+                                u.Short = shortWinP;
+                                u.Long = gName + " (" + shortWinP + ")";
+                            }
                         }
                         else
                         {
-                            string shortWin = winLow == "5h" ? "5h" : winLow == "weekly" ? "7d" : (string.IsNullOrEmpty(win) ? "limit" : win);
-                            u.Key = "agy_model_" + bId;
-                            u.Short = FirstToken(gName) + " " + shortWin;
-                            u.Long = gName + " (" + shortWin + ")";
+                            // Extra provider groups (e.g. Claude / GPT) become their own stacked sub-row.
+                            string prefix = "agy_extra_" + oi.ToString(CultureInfo.InvariantCulture) + ":";
+                            if (winLow == "5h")
+                            {
+                                u.Key = prefix + "five_hour";
+                                u.Short = "5h";
+                                u.Long = "Session (5h)";
+                            }
+                            else if (winLow == "weekly")
+                            {
+                                u.Key = prefix + "seven_day";
+                                u.Short = "7d";
+                                u.Long = "Weekly";
+                            }
+                            else
+                            {
+                                string shortWinE = string.IsNullOrEmpty(win) ? FirstToken(gName) : win;
+                                u.Key = prefix + "other_" + bId;
+                                u.Short = shortWinE;
+                                u.Long = gName + " (" + shortWinE + ")";
+                            }
                         }
                         u.Percent = pct;
 
@@ -2162,6 +2205,35 @@ namespace ClaudeUsageIsland
             if (fx.KeepOnTop && !claudeState.ShuttingDown) KeepOnTop();
         }
 
+        static bool IsSessionWindowKey(string key)
+        {
+            return key == "five_hour" || (key != null && key.EndsWith(":five_hour", StringComparison.Ordinal));
+        }
+
+        static bool IsWeeklyWindowKey(string key)
+        {
+            return key == "seven_day" || (key != null && key.EndsWith(":seven_day", StringComparison.Ordinal));
+        }
+
+        // Returns "agy_extra_<N>" for keys of an extra Antigravity group, otherwise null.
+        static string AgyExtraGroupPrefix(string key)
+        {
+            if (key == null || !key.StartsWith("agy_extra_", StringComparison.Ordinal)) return null;
+            int c = key.IndexOf(':');
+            return c > 0 ? key.Substring(0, c) : null;
+        }
+
+        enum RowIconKind { Claude, Antigravity, System }
+
+        class IslandRow
+        {
+            public UsageState State;
+            public RowIconKind Icon;
+            public Color Tint;
+            public List<UsageWindow> Windows;
+            public bool ShowStaleBadge;
+        }
+
         List<UsageWindow> VisibleWindows(UsageState st)
         {
             List<UsageWindow> list = new List<UsageWindow>();
@@ -2179,19 +2251,77 @@ namespace ClaudeUsageIsland
             {
                 if (w.Key == "five_hour" && settings.ShowSession) list.Add(w);
                 else if (w.Key == "seven_day" && settings.ShowWeekly) list.Add(w);
-                else if (w.Key != "five_hour" && w.Key != "seven_day")
+                else if (w.Key != "five_hour" && w.Key != "seven_day" && settings.ShowModels) list.Add(w);
+            }
+            return list;
+        }
+
+        List<IslandRow> BuildCandidateRows(ProviderId id)
+        {
+            List<IslandRow> rows = new List<IslandRow>();
+            if (id == ProviderId.Claude)
+            {
+                IslandRow r = new IslandRow();
+                r.State = claudeState; r.Icon = RowIconKind.Claude; r.Tint = ClaudeTint;
+                r.Windows = VisibleWindows(claudeState); r.ShowStaleBadge = true;
+                rows.Add(r);
+                return rows;
+            }
+            if (id == ProviderId.System)
+            {
+                IslandRow r = new IslandRow();
+                r.State = systemState; r.Icon = RowIconKind.System; r.Tint = SysTint;
+                r.Windows = VisibleWindows(systemState); r.ShowStaleBadge = false;
+                rows.Add(r);
+                return rows;
+            }
+
+            // Antigravity: primary (Gemini) row, then extra provider groups stacked downward.
+            List<UsageWindow> primary = new List<UsageWindow>();
+            List<string> prefixes = new List<string>();
+            Dictionary<string, List<UsageWindow>> groups = new Dictionary<string, List<UsageWindow>>();
+            if (agyState.Snapshot != null)
+            {
+                foreach (UsageWindow w in agyState.Snapshot.Windows)
                 {
-                    if (st.Profile.Id == ProviderId.Antigravity)
+                    string pfx = AgyExtraGroupPrefix(w.Key);
+                    if (pfx == null)
                     {
-                        if (settings.ShowAgyModels) list.Add(w);
+                        if (w.Key == "five_hour" && settings.ShowSession) primary.Add(w);
+                        else if (w.Key == "seven_day" && settings.ShowWeekly) primary.Add(w);
+                        else if (w.Key != "five_hour" && w.Key != "seven_day" && (settings.ShowSession || settings.ShowWeekly)) primary.Add(w);
                     }
-                    else if (settings.ShowModels)
+                    else if (settings.ShowAgyModels)
                     {
-                        list.Add(w);
+                        bool keep;
+                        if (IsSessionWindowKey(w.Key)) keep = settings.ShowSession;
+                        else if (IsWeeklyWindowKey(w.Key)) keep = settings.ShowWeekly;
+                        else keep = true;
+                        if (!keep) continue;
+                        List<UsageWindow> g;
+                        if (!groups.TryGetValue(pfx, out g)) { g = new List<UsageWindow>(); groups[pfx] = g; prefixes.Add(pfx); }
+                        g.Add(w);
                     }
                 }
             }
-            return list;
+            List<IslandRow> extra = new List<IslandRow>();
+            foreach (string pfx in prefixes)
+            {
+                if (groups[pfx].Count == 0) continue;
+                IslandRow er = new IslandRow();
+                er.State = agyState; er.Icon = RowIconKind.Claude; er.Tint = AgyTint;
+                er.Windows = groups[pfx]; er.ShowStaleBadge = false;
+                extra.Add(er);
+            }
+            if (!(primary.Count == 0 && extra.Count > 0))
+            {
+                IslandRow pr = new IslandRow();
+                pr.State = agyState; pr.Icon = RowIconKind.Antigravity; pr.Tint = AgyTint;
+                pr.Windows = primary; pr.ShowStaleBadge = true;
+                rows.Add(pr);
+            }
+            rows.AddRange(extra);
+            return rows;
         }
 
         static Color ColorFor(double pct)
@@ -2476,12 +2606,12 @@ namespace ClaudeUsageIsland
             }
         }
 
-        bool ProviderLimitReached(UsageState st, DateTime nowUtc, out DateTime? earliestReset)
+        bool RowLimitReached(IslandRow row, DateTime nowUtc, out DateTime? earliestReset)
         {
             earliestReset = null;
-            if (st.Profile.Id == ProviderId.System) return false;
+            if (row.Icon == RowIconKind.System) return false;
             if (!settings.HideWhenLimitReached) return false;
-            List<UsageWindow> wins = VisibleWindows(st);
+            List<UsageWindow> wins = row.Windows;
             if (wins.Count == 0) return false;
             bool reached = false;
             foreach (UsageWindow w in wins)
@@ -2496,23 +2626,23 @@ namespace ClaudeUsageIsland
             return reached;
         }
 
-        List<UsageState> ActiveVisibleRows(DateTime nowUtc, out bool allHidden, out DateTime? nextResetUtc)
+        List<IslandRow> ActiveVisibleRows(DateTime nowUtc, out bool allHidden, out DateTime? nextResetUtc)
         {
             allHidden = false;
             nextResetUtc = null;
-            List<UsageState> enabled = new List<UsageState>();
+            List<IslandRow> candidates = new List<IslandRow>();
             ProviderId[] order = OrderedProviderIds();
             for (int i = 0; i < order.Length; i++)
             {
-                if (ProviderEnabled(order[i])) enabled.Add(StateFor(order[i]));
+                if (ProviderEnabled(order[i])) candidates.AddRange(BuildCandidateRows(order[i]));
             }
 
-            List<UsageState> visible = new List<UsageState>();
+            List<IslandRow> visible = new List<IslandRow>();
             int hiddenCount = 0;
-            foreach (UsageState st in enabled)
+            foreach (IslandRow row in candidates)
             {
                 DateTime? rowReset;
-                if (ProviderLimitReached(st, nowUtc, out rowReset))
+                if (RowLimitReached(row, nowUtc, out rowReset))
                 {
                     hiddenCount++;
                     if (rowReset.HasValue && (!nextResetUtc.HasValue || rowReset.Value < nextResetUtc.Value))
@@ -2520,23 +2650,32 @@ namespace ClaudeUsageIsland
                 }
                 else
                 {
-                    visible.Add(st);
+                    visible.Add(row);
                 }
             }
-            if (enabled.Count > 0 && hiddenCount == enabled.Count)
+            if (candidates.Count > 0 && hiddenCount == candidates.Count)
                 allHidden = true;
+
+            // Show the stale/error badge only once per provider (first visible Antigravity row).
+            bool agyBadgeUsed = false;
+            foreach (IslandRow row in visible)
+            {
+                if (row.State.Profile.Id != ProviderId.Antigravity) continue;
+                if (agyBadgeUsed) row.ShowStaleBadge = false;
+                else { row.ShowStaleBadge = true; agyBadgeUsed = true; }
+            }
             return visible;
         }
 
-        bool AnyRowHasWindows(List<UsageState> rows)
+        bool AnyRowHasWindows(List<IslandRow> rows)
         {
-            foreach (UsageState st in rows)
-                if (VisibleWindows(st).Count > 0) return true;
+            foreach (IslandRow row in rows)
+                if (row.Windows.Count > 0) return true;
             return false;
         }
 
         // Lays out (and optionally draws) the island. Returns its size.
-        Size PaintIsland(Graphics g, List<UsageState> rows, bool expanded, bool draw)
+        Size PaintIsland(Graphics g, List<IslandRow> rows, bool expanded, bool draw)
         {
             float s = UiScale;
             bool island = expanded || settings.Style == "Island";
@@ -2581,7 +2720,7 @@ namespace ClaudeUsageIsland
                     int maxCols = 0;
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        List<UsageWindow> wins = VisibleWindows(rows[ri]);
+                        List<UsageWindow> wins = rows[ri].Windows;
                         rowWins.Add(wins);
                         if (wins.Count > maxCols) maxCols = wins.Count;
                     }
@@ -2600,7 +2739,7 @@ namespace ClaudeUsageIsland
 
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        UsageState st = rows[ri];
+                        UsageState st = rows[ri].State;
                         List<UsageWindow> wins = rowWins[ri];
                         rowCells[ri] = new CellLayout[wins.Count];
                         if (wins.Count == 0)
@@ -2612,7 +2751,7 @@ namespace ClaudeUsageIsland
                         }
                         bool rowExpanded = expanded && wins.Count > 0;
                         bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
-                        bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
+                        bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet && rows[ri].ShowStaleBadge;
                         if (stale)
                             staleBadgeW[ri] = g.MeasureString(st.ErrorBadge, fLabel, PointF.Empty, sf).Width;
 
@@ -2623,7 +2762,7 @@ namespace ClaudeUsageIsland
                             double percent = wasReset ? 0 : w.Percent;
                             string pct = Pct(percent);
                             string countdown = null;
-                            if (settings.CountdownLabels && w.Key == "seven_day" && w.ResetsUtc.HasValue && !wasReset)
+                            if (settings.CountdownLabels && IsWeeklyWindowKey(w.Key) && w.ResetsUtc.HasValue && !wasReset)
                                 countdown = Countdown(w.ResetsUtc.Value);
 
                             CellLayout cell = new CellLayout();
@@ -2647,9 +2786,9 @@ namespace ClaudeUsageIsland
                                     string sub;
                                     if (!string.IsNullOrEmpty(w.Detail)) sub = w.Detail;
                                     else if (!w.ResetsUtc.HasValue) sub = w.Long;
-                                    else if (w.Key == "five_hour") sub = w.ResetsUtc.Value <= nowUtc ? "resets now" : "resets at " + ResetTime(w.ResetsUtc.Value);
+                                    else if (IsSessionWindowKey(w.Key)) sub = w.ResetsUtc.Value <= nowUtc ? "resets now" : "resets at " + ResetTime(w.ResetsUtc.Value);
                                     else sub = "resets in " + Until(w.ResetsUtc);
-                                    if (string.IsNullOrEmpty(w.Detail) && w.Key != "five_hour" && w.Key != "seven_day")
+                                    if (string.IsNullOrEmpty(w.Detail) && !IsSessionWindowKey(w.Key) && !IsWeeklyWindowKey(w.Key))
                                         sub = w.Long.Replace("Weekly ", "") + " - " + sub;
                                     cell.Sub = sub;
                                     cell.SubW = g.MeasureString(sub, fSmall, PointF.Empty, sf).Width;
@@ -2735,7 +2874,7 @@ namespace ClaudeUsageIsland
 
                     for (int ri = 0; ri < rows.Count; ri++)
                     {
-                        UsageState st = rows[ri];
+                        UsageState st = rows[ri].State;
                         List<UsageWindow> wins = rowWins[ri];
                         bool rowExpanded = expanded && wins.Count > 0;
                         float rowTop = totalH;
@@ -2745,7 +2884,7 @@ namespace ClaudeUsageIsland
 
                         // While login is expired, show last numbers dimmed with no badge; menu and tray tooltip still say why.
                         bool quiet = st.Phase == UsagePhase.AuthExpired && st.Snapshot != null;
-                        bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet;
+                        bool stale = st.Snapshot != null && st.ErrorBadge != null && !quiet && rows[ri].ShowStaleBadge;
                         int alpha = quiet ? 115 : 255;
                         Color dim = Color.FromArgb(alpha, DimColor), track = Color.FromArgb(alpha, TrackColor);
 
@@ -2754,21 +2893,20 @@ namespace ClaudeUsageIsland
                         band.Top = rowTop;
                         band.Width = stepped ? (float)rowW[ri] : (float)totalW;
                         band.Height = rh;
-                        band.Tint = st.Profile.Id == ProviderId.Antigravity ? AgyTint
-                            : (st.Profile.Id == ProviderId.System ? SysTint : ClaudeTint);
+                        band.Tint = rows[ri].Tint;
                         bands.Add(band);
 
                         float x = padX;
                         float icx = x + iconSize / 2f;
                         float icy = cy1;
                         int iconAlpha = alpha;
-                        ProviderId pid = st.Profile.Id;
+                        RowIconKind iconKind = rows[ri].Icon;
                         ops.Add(delegate(Graphics gg)
                         {
-                            if (pid == ProviderId.System)
+                            if (iconKind == RowIconKind.System)
                                 DrawSystemIcon(gg, icx, icy, iconSize, iconAlpha);
                             else
-                                DrawIconImage(gg, pid == ProviderId.Antigravity ? AgyIconBmp : ClaudeIconBmp, icx, icy, iconSize, iconAlpha);
+                                DrawIconImage(gg, iconKind == RowIconKind.Antigravity ? AgyIconBmp : ClaudeIconBmp, icx, icy, iconSize, iconAlpha);
                         });
                         x += iconSize + iconGap;
 
@@ -2938,7 +3076,7 @@ namespace ClaudeUsageIsland
             DateTime nowUtc = DateTime.UtcNow;
             bool allHidden;
             DateTime? nextResetUtc;
-            List<UsageState> rows = ActiveVisibleRows(nowUtc, out allHidden, out nextResetUtc);
+            List<IslandRow> rows = ActiveVisibleRows(nowUtc, out allHidden, out nextResetUtc);
 
             if (nextResetUtc.HasValue)
             {
