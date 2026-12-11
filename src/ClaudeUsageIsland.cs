@@ -2346,7 +2346,7 @@ namespace ClaudeUsageIsland
             TimeSpan d = resetsUtc - DateTime.UtcNow;
             if (d.TotalDays >= 1) return (int)d.TotalDays + "d";
             if (d.TotalHours >= 1) return (int)d.TotalHours + "h";
-            return Math.Max(0, (int)Math.Ceiling(d.TotalMinutes)) + "m";
+            return Math.Min(59, Math.Max(1, (int)Math.Ceiling(d.TotalMinutes))) + "m";
         }
 
         static string ResetTime(DateTime resetsUtc)
@@ -2458,6 +2458,7 @@ namespace ClaudeUsageIsland
         {
             public float Left, Top, Width, Height;
             public Color Tint;
+            public ProviderId Provider;
         }
 
         class CellLayout
@@ -2762,7 +2763,8 @@ namespace ClaudeUsageIsland
                             double percent = wasReset ? 0 : w.Percent;
                             string pct = Pct(percent);
                             string countdown = null;
-                            if (settings.CountdownLabels && IsWeeklyWindowKey(w.Key) && w.ResetsUtc.HasValue && !wasReset)
+                            if (w.ResetsUtc.HasValue && !wasReset &&
+                                (IsSessionWindowKey(w.Key) || (settings.CountdownLabels && IsWeeklyWindowKey(w.Key))))
                                 countdown = Countdown(w.ResetsUtc.Value);
 
                             CellLayout cell = new CellLayout();
@@ -2797,7 +2799,7 @@ namespace ClaudeUsageIsland
                             }
                             else
                             {
-                                if (countdown != null)
+                                if (countdown != null && settings.CountdownLabels)
                                 {
                                     cell.Countdown = countdown;
                                     cell.CdW = g.MeasureString(countdown, fLabel, PointF.Empty, sf).Width;
@@ -2894,6 +2896,7 @@ namespace ClaudeUsageIsland
                         band.Width = stepped ? (float)rowW[ri] : (float)totalW;
                         band.Height = rh;
                         band.Tint = rows[ri].Tint;
+                        band.Provider = st.Profile.Id;
                         bands.Add(band);
 
                         float x = padX;
@@ -3017,11 +3020,18 @@ namespace ClaudeUsageIsland
                         using (SolidBrush b = new SolidBrush(BgColor)) g.FillPath(b, p);
                         GraphicsState saved = g.Save();
                         g.SetClip(p, CombineMode.Intersect);
-                        for (int bi = 0; bi < bands.Count; bi++)
+                        for (int bi = 0; bi < bands.Count; )
                         {
                             RowBand band = bands[bi];
+                            float h = band.Height;
+                            while (bi + 1 < bands.Count && bands[bi + 1].Provider == band.Provider && bands[bi + 1].Width == band.Width)
+                            {
+                                bi++;
+                                h += bands[bi].Height;
+                            }
                             using (SolidBrush tb = new SolidBrush(band.Tint))
-                                g.FillRectangle(tb, 0f, band.Top, band.Width, band.Height);
+                                g.FillRectangle(tb, 0f, band.Top, band.Width, h);
+                            bi++;
                         }
                         if (bands.Count > 1)
                         {
@@ -3029,6 +3039,7 @@ namespace ClaudeUsageIsland
                             {
                                 for (int bi = 0; bi < bands.Count - 1; bi++)
                                 {
+                                    if (bands[bi].Provider == bands[bi + 1].Provider) continue;
                                     float splitY = (float)Math.Round(bands[bi].Top + bands[bi].Height)
                                         + (bands[bi].Width > bands[bi + 1].Width ? -0.5f : 0.5f);
                                     float seamW = Math.Min(bands[bi].Width, bands[bi + 1].Width) - 0.5f;

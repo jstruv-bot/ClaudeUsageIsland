@@ -1364,7 +1364,7 @@ func countdown(_ date: Date) -> String {
     let d = date.timeIntervalSinceNow
     if d >= 86400 { return "\(Int(d / 86400))d" }
     if d >= 3600 { return "\(Int(d / 3600))h" }
-    return "\(max(0, Int((d / 60).rounded(.up))))m"
+    return "\(min(59, max(1, Int((d / 60).rounded(.up)))))m"
 }
 
 func resetTime(_ date: Date) -> String {
@@ -1557,6 +1557,7 @@ func drawSparkline(gx: CGFloat, gy: CGFloat, gw: CGFloat, gh: CGFloat, history: 
 struct RowBand {
     let rect: NSRect
     let tint: NSColor
+    let provider: ProviderId
 }
 
 final class IslandView: NSView {
@@ -1630,15 +1631,24 @@ final class IslandView: NSView {
 
         NSGraphicsContext.saveGraphicsState()
         p.addClip()
-        for band in bands {
+        var bi = 0
+        while bi < bands.count {
+            let band = bands[bi]
+            var h = band.rect.height
+            while bi + 1 < bands.count && bands[bi + 1].provider == band.provider && bands[bi + 1].rect.width == band.rect.width {
+                bi += 1
+                h += bands[bi].rect.height
+            }
             band.tint.setFill()
-            band.rect.fill(using: .sourceOver)
+            NSRect(x: band.rect.origin.x, y: band.rect.origin.y, width: band.rect.width, height: h).fill(using: .sourceOver)
+            bi += 1
         }
         if bands.count > 1 {
             dividerColor.setStroke()
-            for bi in 0..<(bands.count - 1) {
-                let splitY = round(bands[bi].rect.maxY) + (bands[bi].rect.width > bands[bi + 1].rect.width ? -0.5 : 0.5)
-                let seamW = min(bands[bi].rect.width, bands[bi + 1].rect.width) - 0.5
+            for di in 0..<(bands.count - 1) {
+                if bands[di].provider == bands[di + 1].provider { continue }
+                let splitY = round(bands[di].rect.maxY) + (bands[di].rect.width > bands[di + 1].rect.width ? -0.5 : 0.5)
+                let seamW = min(bands[di].rect.width, bands[di + 1].rect.width) - 0.5
                 let seam = NSBezierPath()
                 seam.move(to: NSPoint(x: 0.5, y: splitY))
                 seam.line(to: NSPoint(x: seamW, y: splitY))
@@ -2240,7 +2250,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let percent = wasReset ? 0 : w.percent
                     let pct = pctText(percent)
                     var countdownText: String? = nil
-                    if st.countdownLabels, isWeeklyWindowKey(w.key), !wasReset, let r = w.resets {
+                    if !wasReset, let r = w.resets,
+                       (isSessionWindowKey(w.key) || (st.countdownLabels && isWeeklyWindowKey(w.key))) {
                         countdownText = countdown(r)
                     }
                     var cell = CellLayout()
@@ -2279,7 +2290,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             colSubW[i] = max(colSubW[i], cell.subW)
                         }
                     } else {
-                        if let cd = countdownText {
+                        if let cd = countdownText, st.countdownLabels {
                             cell.countdown = cd
                             cell.cdW = width(cd, fLabel)
                             colHasCd[i] = true
@@ -2353,7 +2364,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let bandW = stepped ? rowW[ri] : totalW
                 let iconKind = rowItem.icon
                 let bandTint: NSColor = rowItem.tint
-                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: bandTint))
+                bands.append(RowBand(rect: NSRect(x: 0, y: rowTop, width: bandW, height: rh), tint: bandTint, provider: rowState.profile.id))
 
                 var x = padX
                 let icx = x + iconSize / 2
