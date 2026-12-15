@@ -16,6 +16,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -68,15 +69,26 @@ namespace ClaudeUsageIsland
         }
 
         [STAThread]
-        static void Main()
+        static int Main(string[] args)
         {
+            if (args != null && args.Length >= 2 && args[0] == "--smoke-test")
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                return RunSmokeTest(args[1]);
+            }
+            if (args != null && args.Length >= 2 && args[0] == "--unit-test")
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                return RunUnitTests(args[1]);
+            }
+
             bool created;
             Mutex mutex = new Mutex(true, SingleInstanceMutexName(), out created);
             if (!created)
             {
                 if (WakeMessage != 0)
                     PostMessage((IntPtr)0xFFFF /*HWND_BROADCAST*/, WakeMessage, IntPtr.Zero, IntPtr.Zero);
-                return;
+                return 0;
             }
             try { SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
@@ -85,6 +97,167 @@ namespace ClaudeUsageIsland
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new IslandForm());
             GC.KeepAlive(mutex);
+            return 0;
+        }
+
+        static int RunSmokeTest(string outPath)
+        {
+            StringBuilder sb = new StringBuilder();
+            try
+            {
+                string ua = UsageClient.ResolveUserAgent();
+                sb.AppendLine("UserAgent=" + ua);
+                FetchOutcome outcome = UsageClient.Fetch(1, null, false, delegate { return false; }, delegate { });
+                sb.AppendLine("Success=" + outcome.Success);
+                sb.AppendLine("StatusCode=" + outcome.StatusCode);
+                sb.AppendLine("ErrorKind=" + outcome.ErrorKind);
+                sb.AppendLine("TokenRefreshed=" + outcome.TokenRefreshed);
+                if (outcome.Snapshot != null)
+                {
+                    sb.AppendLine("FetchedUtc=" + outcome.Snapshot.FetchedUtc.ToString("o", CultureInfo.InvariantCulture));
+                    foreach (UsageWindow w in outcome.Snapshot.Windows)
+                    {
+                        string reset = w.ResetsUtc.HasValue ? w.ResetsUtc.Value.ToString("o", CultureInfo.InvariantCulture) : "none";
+                        sb.AppendLine("Window:" + w.Key + "=" + w.Percent.ToString("0.##", CultureInfo.InvariantCulture) + "% resets=" + reset);
+                    }
+                }
+                Settings.AtomicWriteText(outPath, sb.ToString());
+                return outcome.Success ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("Exception=" + ex.GetType().Name + ": " + ex.Message);
+                try { Settings.AtomicWriteText(outPath, sb.ToString()); } catch { }
+                return 1;
+            }
+        }
+
+        static int RunUnitTests(string outPath)
+        {
+            List<string> results = new List<string>();
+            int failed = 0;
+            Action<string, bool, string> assert = delegate(string name, bool cond, string detail)
+            {
+                if (cond) results.Add("PASS: " + name);
+                else { failed++; results.Add("FAIL: " + name + " (" + detail + ")"); }
+            };
+
+            try
+            {
+                DateTime now = new DateTime(2026, 12, 14, 12, 0, 0, DateTimeKind.Utc);
+
+                // 1. 429 backoff progression: 5m -> 10m -> 15m (capped at 15m, never 15s)
+                UsageState s1 = new UsageState(ProviderProfile.Claude);
+                s1.InFlightGeneration = 1;
+                FetchOutcome o429 = new FetchOutcome { Generation = 1, ErrorKind = UsageErrorKind.RateLimited };
+                UsageStateMachine.OnFetchCompleted(s1, now, 300, o429);
+                double w1 = (s1.RetryAfterUtc.Value - now).TotalSeconds;
+                assert("429_backoff_1_5m", Math.Abs(w1 - 300.0) < 1.0, "got=" + w1);
+
+                s1.InFlightGeneration = 2;
+                o429.Generation = 2;
+                UsageStateMachine.OnFetchCompleted(s1, now, 300, o429);
+                double w2 = (s1.RetryAfterUtc.Value - now).TotalSeconds;
+                assert("429_backoff_2_10m", Math.Abs(w2 - 600.0) < 1.0, "got=" + w2);
+
+                s1.InFlightGeneration = 3;
+                o429.Generation = 3;
+                UsageStateMachine.OnFetchCompleted(s1, now, 300, o429);
+                double w3 = (s1.RetryAfterUtc.Value - now).TotalSeconds;
+                assert("429_backoff_3_15m", Math.Abs(w3 - 900.0) < 1.0, "got=" + w3);
+
+                s1.InFlightGeneration = 4;
+                o429.Generation = 4;
+                UsageStateMachine.OnFetchCompleted(s1, now, 300, o429);
+                double w4 = (s1.RetryAfterUtc.Value - now).TotalSeconds;
+                assert("429_backoff_4_cap_15m", Math.Abs(w4 - 900.0) < 1.0, "got=" + w4);
+
+                // 2. Honest "Rate limited" badge logic
+                assert("429_no_snapshot_not_rate_limited_badge", s1.ErrorBadge != "Rate limited", "badge=" + s1.ErrorBadge);
+
+                UsageState s2 = new UsageState(ProviderProfile.Claude);
+                s2.Snapshot = new UsageSnapshot { FetchedUtc = now.AddMinutes(-2) };
+                s2.Snapshot.Windows.Add(new UsageWindow { Key = "five_hour", Short = "5h", Long = "Session (5h)", Percent = 42.0, ResetsUtc = now.AddHours(3) });
+                s2.Snapshot.Windows.Add(new UsageWindow { Key = "seven_day", Short = "7d", Long = "Weekly", Percent = 18.0, ResetsUtc = now.AddDays(4) });
+                s2.InFlightGeneration = 1;
+                UsageStateMachine.OnFetchCompleted(s2, now, 300, new FetchOutcome { Generation = 1, ErrorKind = UsageErrorKind.RateLimited });
+                assert("429_cached_under_100_no_badge", s2.ErrorBadge == null, "badge=" + s2.ErrorBadge);
+                assert("429_cached_under_100_tooltip", s2.ErrorMessage != null && s2.ErrorMessage.IndexOf("Cached usage", StringComparison.OrdinalIgnoreCase) >= 0, "msg=" + s2.ErrorMessage);
+                assert("429_cached_under_100_keeps_snapshot", s2.Snapshot != null && s2.Snapshot.Windows.Count == 2, "snap lost");
+
+                UsageState s3 = new UsageState(ProviderProfile.Claude);
+                s3.Snapshot = new UsageSnapshot { FetchedUtc = now.AddMinutes(-2) };
+                s3.Snapshot.Windows.Add(new UsageWindow { Key = "five_hour", Short = "5h", Long = "Session (5h)", Percent = 100.0, ResetsUtc = now.AddHours(2) });
+                s3.InFlightGeneration = 1;
+                UsageStateMachine.OnFetchCompleted(s3, now, 300, new FetchOutcome { Generation = 1, ErrorKind = UsageErrorKind.RateLimited });
+                assert("429_exhausted_shows_rate_limited_badge", s3.ErrorBadge == "Rate limited", "badge=" + s3.ErrorBadge);
+
+                // 3. Idle 12m poll + activity-aware 120s debounce
+                UsageState s4 = new UsageState(ProviderProfile.Claude);
+                s4.InFlightGeneration = 1;
+                s4.LastRequestUtc = now;
+                UsageSnapshot okSnap = new UsageSnapshot { FetchedUtc = now };
+                okSnap.Windows.Add(new UsageWindow { Key = "five_hour", Short = "5h", Long = "Session (5h)", Percent = 10.0, ResetsUtc = now.AddHours(4) });
+                StateEffects fxOk = UsageStateMachine.OnFetchCompleted(s4, now, 60, new FetchOutcome { Generation = 1, Success = true, Snapshot = okSnap });
+                double idleSec = (fxOk.SchedulePollAtUtc.Value - now).TotalSeconds;
+                assert("claude_idle_poll_at_least_12m", idleSec >= 720.0, "got=" + idleSec);
+
+                StateEffects fxActEarly = UsageStateMachine.OnClaudeActivity(s4, now.AddSeconds(30));
+                assert("activity_early_no_immediate_fetch", !fxActEarly.StartFetch, "started too early");
+                assert("activity_early_schedules_at_120s", fxActEarly.SchedulePollAtUtc.HasValue && Math.Abs((fxActEarly.SchedulePollAtUtc.Value - now.AddSeconds(120)).TotalSeconds) < 1.0, "sched=" + fxActEarly.SchedulePollAtUtc);
+
+                StateEffects fxActReady = UsageStateMachine.OnClaudeActivity(s4, now.AddSeconds(125));
+                assert("activity_after_120s_fetches", fxActReady.StartFetch, "did not start fetch");
+
+                // 4. Manual refresh works during cooldown
+                StateEffects fxMan = UsageStateMachine.OnManualRefresh(s2, now.AddSeconds(30));
+                assert("manual_refresh_allowed_in_cooldown", fxMan.StartFetch, "manual refresh blocked");
+
+                // 5. User-Agent format
+                string ua = UsageClient.ResolveUserAgent();
+                assert("user_agent_claude_code", ua != null && ua.StartsWith("claude-code/", StringComparison.Ordinal), "ua=" + ua);
+
+                // 6. Single-flight #54443 adoption guard (temp dir, zero real credentials touched)
+                string tmpDir = Path.Combine(Path.GetTempPath(), "cui_test_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmpDir);
+                string prevCfg = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+                try
+                {
+                    Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", tmpDir);
+                    string credPath = Path.Combine(tmpDir, ".credentials.json");
+                    string sampleJson = "{\"otherRoot\":123,\"claudeAiOauth\":{\"accessToken\":\"tok_new_from_other_proc\",\"refreshToken\":\"rt_keep_me\",\"expiresAt\":4102444800000,\"scopes\":[\"user:profile\"],\"subscriptionType\":\"team\",\"rateLimitTier\":\"tier4\"}}";
+                    Settings.AtomicWriteText(credPath, sampleJson);
+
+                    string nt, nfp;
+                    DateTime? nexp, nmtime;
+                    bool rotatedByRemote;
+                    bool adopted = UsageClient.TrySingleFlightRefresh("tok_old_failed", delegate { return false; }, delegate { }, out nt, out nexp, out nfp, out nmtime, out rotatedByRemote);
+                    assert("single_flight_adopts_on_disk_token", adopted && nt == "tok_new_from_other_proc" && !rotatedByRemote, "adopted=" + adopted + " remote=" + rotatedByRemote);
+
+                    // Verify credentials JSON preservation helper (missing refresh_token in response keeps existing refreshToken)
+                    Dictionary<string, object> respNoRt = new Dictionary<string, object>();
+                    respNoRt["access_token"] = "tok_fresh_2";
+                    respNoRt["expires_in"] = 7200;
+                    bool merged = UsageClient.ApplyTokenResponseToDisk(credPath, respNoRt, out nt, out nexp, out nfp, out nmtime);
+                    string afterText = File.ReadAllText(credPath, Encoding.UTF8);
+                    assert("atomic_merge_preserves_refresh_token", merged && afterText.Contains("rt_keep_me") && afterText.Contains("tok_fresh_2"), "merge failed");
+                    assert("atomic_merge_preserves_sibling_keys", afterText.Contains("otherRoot") && afterText.Contains("subscriptionType") && afterText.Contains("rateLimitTier"), "keys lost");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", prevCfg);
+                    try { Directory.Delete(tmpDir, true); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                results.Add("EXCEPTION: " + ex.GetType().Name + ": " + ex.Message);
+            }
+
+            results.Add("SUMMARY: failed=" + failed);
+            Settings.AtomicWriteText(outPath, string.Join(Environment.NewLine, results.ToArray()));
+            return failed == 0 ? 0 : 1;
         }
     }
 
@@ -105,7 +278,7 @@ namespace ClaudeUsageIsland
         public string TopProvider = "Claude";  // Claude | Antigravity | System
         public const int MinRefreshSeconds = 15;
         public int Opacity = 95;
-        public int RefreshSeconds = 300;
+        public int RefreshSeconds = 720;
         public bool ClickThrough = false;
         public bool ExpandOnHover = false;
         public bool CountdownLabels = false;
@@ -418,6 +591,7 @@ namespace ClaudeUsageIsland
         public DateTime? RetryAfterUtc;
         public string CredFingerprint;
         public DateTime? CredMtimeUtc;
+        public bool TokenRefreshed;
     }
 
     class UsageState
@@ -474,7 +648,31 @@ namespace ClaudeUsageIsland
     {
         const int AuthSafetyPollSeconds = 300;
         const int ManualDebounceSeconds = 10;
+        public const int ClaudeIdlePollSeconds = 720;
+        public const int ClaudeActivityMinGapSeconds = 120;
         static readonly Random Rng = new Random();
+
+        static int EffectivePollSeconds(UsageState s, int refreshSeconds)
+        {
+            if (s != null && s.Profile.Id == ProviderId.Claude)
+                return Math.Max(ClaudeIdlePollSeconds, refreshSeconds);
+            return Math.Max(Settings.MinRefreshSeconds, refreshSeconds);
+        }
+
+        public static bool IsQuotaExhausted(UsageSnapshot snap, DateTime nowUtc)
+        {
+            if (snap == null || snap.Windows == null) return false;
+            for (int i = 0; i < snap.Windows.Count; i++)
+            {
+                UsageWindow w = snap.Windows[i];
+                if (w == null) continue;
+                if (w.ResetsUtc.HasValue && w.ResetsUtc.Value <= nowUtc) continue;
+                bool isPrimary = w.Key == "five_hour" || w.Key == "seven_day"
+                    || (w.Key != null && (w.Key.EndsWith(":five_hour", StringComparison.Ordinal) || w.Key.EndsWith(":seven_day", StringComparison.Ordinal)));
+                if (isPrimary && w.Percent >= 100.0) return true;
+            }
+            return false;
+        }
 
         static void BeginFetch(UsageState s, StateEffects fx, DateTime nowUtc, string localOnlyFp, bool skipExpiryCheck, bool countAsRequest)
         {
@@ -509,11 +707,11 @@ namespace ClaudeUsageIsland
             {
                 double raw = (retryAfterUtc.Value - nowUtc).TotalSeconds;
                 if (raw > 0) baseWait = Math.Max(60.0, Math.Min(3600.0, raw));
-                else baseWait = Math.Max(60.0, Math.Min(3600.0, (double)(300 << Math.Min(Math.Max(0, failures - 1), 4))));
+                else baseWait = Math.Min(900.0, 300.0 * Math.Max(1, failures));
             }
             else
             {
-                baseWait = Math.Max(60.0, Math.Min(3600.0, (double)(300 << Math.Min(Math.Max(0, failures - 1), 4))));
+                baseWait = Math.Min(900.0, 300.0 * Math.Max(1, failures));
             }
             floorUtc = nowUtc.AddSeconds(baseWait);
             double jitter = 1.0 + Rng.NextDouble() * 4.0;
@@ -578,7 +776,7 @@ namespace ClaudeUsageIsland
         public static StateEffects OnManualRefresh(UsageState s, DateTime nowUtc)
         {
             StateEffects fx = new StateEffects();
-            if (s.ShuttingDown || s.IsRateLimited(nowUtc)) return fx;
+            if (s.ShuttingDown) return fx;
             if (s.LastRequestUtc.HasValue && (nowUtc - s.LastRequestUtc.Value).TotalSeconds < ManualDebounceSeconds) return fx;
             if (s.Snapshot == null)
             {
@@ -592,11 +790,35 @@ namespace ClaudeUsageIsland
             return fx;
         }
 
+        public static StateEffects OnClaudeActivity(UsageState s, DateTime nowUtc)
+        {
+            StateEffects fx = new StateEffects();
+            if (s.ShuttingDown || s.IsFetching || s.IsRateLimited(nowUtc)) return fx;
+            if (s.Phase == UsagePhase.AuthExpired || s.Phase == UsagePhase.Unauthenticated) return fx;
+            if (s.LastRequestUtc.HasValue)
+            {
+                double elapsed = (nowUtc - s.LastRequestUtc.Value).TotalSeconds;
+                if (elapsed < ClaudeActivityMinGapSeconds)
+                {
+                    DateTime earliest = s.LastRequestUtc.Value.AddSeconds(ClaudeActivityMinGapSeconds);
+                    if (!s.NextFetchUtc.HasValue || earliest < s.NextFetchUtc.Value)
+                    {
+                        s.NextFetchUtc = earliest;
+                        fx.SchedulePollAtUtc = earliest;
+                    }
+                    return fx;
+                }
+            }
+            BeginFetch(s, fx, nowUtc, null, false, true);
+            fx.RenderUi = true;
+            return fx;
+        }
+
         public static StateEffects OnRefreshIntervalChanged(UsageState s, DateTime nowUtc, int newRefreshSeconds)
         {
             StateEffects fx = new StateEffects();
             if (s.ShuttingDown) return fx;
-            int sec = Math.Max(Settings.MinRefreshSeconds, newRefreshSeconds);
+            int sec = EffectivePollSeconds(s, newRefreshSeconds);
             if (s.Phase == UsagePhase.Healthy && !s.IsFetching)
             {
                 DateTime anchor = s.LastSuccessUtc.HasValue ? s.LastSuccessUtc.Value : nowUtc;
@@ -638,7 +860,7 @@ namespace ClaudeUsageIsland
                 fx.RenderUi = true;
                 return fx;
             }
-            int sec = Math.Max(Settings.MinRefreshSeconds, refreshSeconds);
+            int sec = EffectivePollSeconds(s, refreshSeconds);
             if (!s.LastSuccessUtc.HasValue || (nowUtc - s.LastSuccessUtc.Value).TotalSeconds >= sec)
             {
                 BeginFetch(s, fx, nowUtc, null, false, true);
@@ -696,7 +918,7 @@ namespace ClaudeUsageIsland
                 s.LastSuccessUtc = nowUtc;
                 s.LastCredFingerprint = outcome.CredFingerprint;
                 s.LastCredMtimeUtc = outcome.CredMtimeUtc;
-                DateTime next = nowUtc.AddSeconds(Math.Max(Settings.MinRefreshSeconds, refreshSeconds));
+                DateTime next = nowUtc.AddSeconds(EffectivePollSeconds(s, refreshSeconds));
                 s.NextFetchUtc = next;
                 fx.SchedulePollAtUtc = next;
                 fx.RenderUi = true;
@@ -769,8 +991,21 @@ namespace ClaudeUsageIsland
                 DateTime next = nowUtc.AddSeconds(waitSec);
                 s.RetryAfterUtc = floorUtc;
                 s.NextFetchUtc = next;
-                s.ErrorMessage = "Rate limited, retrying at " + FormatRetryAt(next);
-                s.ErrorBadge = "Rate limited";
+                if (IsQuotaExhausted(s.Snapshot, nowUtc))
+                {
+                    s.ErrorMessage = "Rate limited, retrying at " + FormatRetryAt(next);
+                    s.ErrorBadge = "Rate limited";
+                }
+                else if (s.Snapshot != null)
+                {
+                    s.ErrorMessage = "Cached usage (stats endpoint cooldown, retrying at " + FormatRetryAt(next) + ")";
+                    s.ErrorBadge = null;
+                }
+                else
+                {
+                    s.ErrorMessage = "Stats endpoint cooldown, retrying at " + FormatRetryAt(next);
+                    s.ErrorBadge = "Cooldown";
+                }
                 fx.SchedulePollAtUtc = next;
                 fx.RenderUi = true;
                 return fx;
@@ -850,6 +1085,19 @@ namespace ClaudeUsageIsland
     static class UsageClient
     {
         static readonly DateTime EpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        const string OAuthClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+        const string FallbackUserAgent = "claude-code/2.1.332";
+        const int ProactiveRefreshLeadSeconds = 300;
+        const int RateLimitRefreshCooldownMinutes = 15;
+        const int LockTimeoutMs = 5000;
+
+        static readonly object uaLock = new object();
+        static string cachedUserAgent;
+
+        static readonly object refreshStateLock = new object();
+        static DateTime? lastOAuthRefreshUtc;
+        static bool lastOAuthRefreshLoaded;
+        static DateTime? lastSelfWriteUtc;
 
         public static string ConfigDir()
         {
@@ -864,6 +1112,122 @@ namespace ClaudeUsageIsland
             string o = Environment.GetEnvironmentVariable("CLAUDE_USAGE_ISLAND_API_URL");
             if (!string.IsNullOrEmpty(o) && (o.StartsWith("http://127.0.0.1:") || o.StartsWith("http://localhost:"))) return o;
             return "https://api.anthropic.com/api/oauth/usage";
+        }
+
+        static string TokenUrl()
+        {
+            string o = Environment.GetEnvironmentVariable("CLAUDE_USAGE_ISLAND_TOKEN_URL");
+            if (!string.IsNullOrEmpty(o) && (o.StartsWith("http://127.0.0.1:") || o.StartsWith("http://localhost:"))) return o;
+            return "https://platform.claude.com/v1/oauth/token";
+        }
+
+        public static string ResolveUserAgent()
+        {
+            lock (uaLock)
+            {
+                if (!string.IsNullOrEmpty(cachedUserAgent)) return cachedUserAgent;
+                string ua = FallbackUserAgent;
+                try
+                {
+                    string claudeExe = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        ".local", "bin", "claude.exe");
+                    if (File.Exists(claudeExe))
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = claudeExe;
+                        psi.Arguments = "--version";
+                        psi.UseShellExecute = false;
+                        psi.CreateNoWindow = true;
+                        psi.RedirectStandardOutput = true;
+                        psi.RedirectStandardError = true;
+                        using (Process p = Process.Start(psi))
+                        {
+                            if (p != null)
+                            {
+                                string output = p.StandardOutput.ReadToEnd();
+                                if (!p.WaitForExit(2500))
+                                {
+                                    try { p.Kill(); } catch { }
+                                }
+                                if (!string.IsNullOrEmpty(output))
+                                {
+                                    Match m = Regex.Match(output, @"\b(\d+\.\d+\.\d+)\b");
+                                    if (m.Success) ua = "claude-code/" + m.Groups[1].Value;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                cachedUserAgent = ua;
+                return cachedUserAgent;
+            }
+        }
+
+        static string LastRefreshFilePath()
+        {
+            return Path.Combine(Settings.Dir, "last-oauth-refresh.txt");
+        }
+
+        static DateTime? GetLastOAuthRefreshUtc()
+        {
+            lock (refreshStateLock)
+            {
+                if (!lastOAuthRefreshLoaded)
+                {
+                    lastOAuthRefreshLoaded = true;
+                    try
+                    {
+                        string path = LastRefreshFilePath();
+                        if (File.Exists(path))
+                        {
+                            string s = File.ReadAllText(path, Encoding.UTF8).Trim();
+                            long ticks;
+                            if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks) && ticks > 0)
+                                lastOAuthRefreshUtc = new DateTime(ticks, DateTimeKind.Utc);
+                        }
+                    }
+                    catch { }
+                }
+                return lastOAuthRefreshUtc;
+            }
+        }
+
+        static void RecordOAuthRefreshUtc(DateTime utc)
+        {
+            lock (refreshStateLock)
+            {
+                lastOAuthRefreshLoaded = true;
+                lastOAuthRefreshUtc = utc;
+                try
+                {
+                    Settings.AtomicWriteText(LastRefreshFilePath(), utc.Ticks.ToString(CultureInfo.InvariantCulture));
+                }
+                catch { }
+            }
+        }
+
+        static bool CanRefreshForRateLimit(DateTime nowUtc)
+        {
+            DateTime? last = GetLastOAuthRefreshUtc();
+            return !last.HasValue || (nowUtc - last.Value).TotalMinutes >= RateLimitRefreshCooldownMinutes;
+        }
+
+        public static bool WasRecentSelfWrite(DateTime nowUtc)
+        {
+            lock (refreshStateLock)
+            {
+                return lastSelfWriteUtc.HasValue && (nowUtc - lastSelfWriteUtc.Value).TotalSeconds < 4.0;
+            }
+        }
+
+        static void MarkSelfWrite(DateTime utc)
+        {
+            lock (refreshStateLock)
+            {
+                lastSelfWriteUtc = utc;
+            }
         }
 
         static string ComputeFingerprint(string token)
@@ -890,9 +1254,21 @@ namespace ClaudeUsageIsland
             return null;
         }
 
-        static bool ReadCredential(Func<bool> isCancelled, out string token, out DateTime? expiresUtc, out string fingerprint, out DateTime? mtimeUtc, out UsageErrorKind errKind)
+        static bool ReadCredentialFull(
+            Func<bool> isCancelled,
+            out Dictionary<string, object> rootObj,
+            out Dictionary<string, object> oauthObj,
+            out string token,
+            out string refreshToken,
+            out DateTime? expiresUtc,
+            out string fingerprint,
+            out DateTime? mtimeUtc,
+            out UsageErrorKind errKind)
         {
+            rootObj = null;
+            oauthObj = null;
             token = null;
+            refreshToken = null;
             expiresUtc = null;
             fingerprint = null;
             mtimeUtc = null;
@@ -925,12 +1301,16 @@ namespace ClaudeUsageIsland
                         Dictionary<string, object> root = ser.DeserializeObject(text) as Dictionary<string, object>;
                         Dictionary<string, object> oauth = (root != null && root.ContainsKey("claudeAiOauth")) ? root["claudeAiOauth"] as Dictionary<string, object> : null;
                         string tok = (oauth != null && oauth.ContainsKey("accessToken")) ? oauth["accessToken"] as string : null;
+                        string rtok = (oauth != null && oauth.ContainsKey("refreshToken")) ? oauth["refreshToken"] as string : null;
                         if (string.IsNullOrEmpty(tok))
                         {
                             errKind = UsageErrorKind.MissingCredentials;
                             return false;
                         }
+                        rootObj = root;
+                        oauthObj = oauth;
                         token = tok;
+                        refreshToken = rtok;
                         expiresUtc = ParseExpiresAt(oauth);
                         fingerprint = ComputeFingerprint(tok);
                         errKind = UsageErrorKind.None;
@@ -948,6 +1328,214 @@ namespace ClaudeUsageIsland
                 if (attempt < 2 && !isCancelled()) Thread.Sleep(backoffMs[attempt]);
             }
             return false;
+        }
+
+        static bool ReadCredential(Func<bool> isCancelled, out string token, out DateTime? expiresUtc, out string fingerprint, out DateTime? mtimeUtc, out UsageErrorKind errKind)
+        {
+            Dictionary<string, object> root, oauth;
+            string rtok;
+            return ReadCredentialFull(isCancelled, out root, out oauth, out token, out rtok, out expiresUtc, out fingerprint, out mtimeUtc, out errKind);
+        }
+
+        static FileStream AcquireRefreshLock(string lockPath, Func<bool> isCancelled)
+        {
+            string dir = Path.GetDirectoryName(lockPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(LockTimeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (isCancelled()) return null;
+                try
+                {
+                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException)
+                {
+                    Thread.Sleep(100);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    Thread.Sleep(100);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        internal static bool ApplyTokenResponseToDisk(
+            string credPath,
+            Dictionary<string, object> respObj,
+            out string newToken,
+            out DateTime? newExpiresUtc,
+            out string newFp,
+            out DateTime? newMtimeUtc)
+        {
+            newToken = null;
+            newExpiresUtc = null;
+            newFp = null;
+            newMtimeUtc = null;
+
+            if (respObj == null) return false;
+            string accessTok = respObj.ContainsKey("access_token") ? respObj["access_token"] as string : null;
+            if (string.IsNullOrEmpty(accessTok)) return false;
+
+            string refreshTok = respObj.ContainsKey("refresh_token") ? respObj["refresh_token"] as string : null;
+            double expiresInSec = 28800.0;
+            if (respObj.ContainsKey("expires_in") && respObj["expires_in"] != null && !(respObj["expires_in"] is bool))
+            {
+                try
+                {
+                    double parsed = Convert.ToDouble(respObj["expires_in"], CultureInfo.InvariantCulture);
+                    if (parsed > 0) expiresInSec = parsed;
+                }
+                catch { }
+            }
+
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = int.MaxValue;
+
+            Dictionary<string, object> root = null;
+            if (File.Exists(credPath))
+            {
+                string existing = File.ReadAllText(credPath, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(existing))
+                    root = ser.DeserializeObject(existing) as Dictionary<string, object>;
+            }
+            if (root == null) root = new Dictionary<string, object>();
+
+            Dictionary<string, object> oauth = root.ContainsKey("claudeAiOauth") ? root["claudeAiOauth"] as Dictionary<string, object> : null;
+            if (oauth == null) oauth = new Dictionary<string, object>();
+
+            DateTime nowUtc = DateTime.UtcNow;
+            long nowMs = (long)(nowUtc - EpochUtc).TotalMilliseconds;
+            long newExpMs = nowMs + (long)(expiresInSec * 1000.0);
+
+            oauth["accessToken"] = accessTok;
+            oauth["expiresAt"] = newExpMs;
+            // NEVER overwrite refreshToken with an empty value; preserve existing if omitted or empty.
+            if (!string.IsNullOrEmpty(refreshTok))
+                oauth["refreshToken"] = refreshTok;
+
+            root["claudeAiOauth"] = oauth;
+
+            string updatedJson = ser.Serialize(root);
+            Settings.AtomicWriteText(credPath, updatedJson);
+            MarkSelfWrite(DateTime.UtcNow);
+
+            newToken = accessTok;
+            newExpiresUtc = EpochUtc.AddMilliseconds(newExpMs);
+            newFp = ComputeFingerprint(accessTok);
+            try { newMtimeUtc = File.GetLastWriteTimeUtc(credPath); } catch { newMtimeUtc = DateTime.UtcNow; }
+            return true;
+        }
+
+        internal static bool TrySingleFlightRefresh(
+            string failedToken,
+            Func<bool> isCancelled,
+            Action<HttpWebRequest> registerRequest,
+            out string newToken,
+            out DateTime? newExpiresUtc,
+            out string newFp,
+            out DateTime? newMtimeUtc,
+            out bool rotatedByRemote)
+        {
+            newToken = null;
+            newExpiresUtc = null;
+            newFp = null;
+            newMtimeUtc = null;
+            rotatedByRemote = false;
+
+            string cfgDir = ConfigDir();
+            string credPath = Path.Combine(cfgDir, ".credentials.json");
+            string lockPath = Path.Combine(cfgDir, ".credentials.refresh.lock");
+
+            FileStream lockFs = AcquireRefreshLock(lockPath, isCancelled);
+            if (lockFs == null) return false;
+
+            try
+            {
+                if (isCancelled()) return false;
+
+                // Race-free rotation guard (#54443): re-read after acquiring exclusive lock.
+                Dictionary<string, object> root, oauth;
+                string onDiskToken, onDiskRefresh, onDiskFp;
+                DateTime? onDiskExp, onDiskMtime;
+                UsageErrorKind readErr;
+                if (!ReadCredentialFull(isCancelled, out root, out oauth, out onDiskToken, out onDiskRefresh, out onDiskExp, out onDiskFp, out onDiskMtime, out readErr))
+                    return false;
+
+                if (!string.IsNullOrEmpty(onDiskToken) && onDiskToken != failedToken)
+                {
+                    // Another process already rotated the token; adopt it without calling /v1/oauth/token.
+                    newToken = onDiskToken;
+                    newExpiresUtc = onDiskExp;
+                    newFp = onDiskFp;
+                    newMtimeUtc = onDiskMtime;
+                    rotatedByRemote = false;
+                    return true;
+                }
+
+                if (string.IsNullOrEmpty(onDiskRefresh)) return false;
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = int.MaxValue;
+                Dictionary<string, object> reqPayload = new Dictionary<string, object>();
+                reqPayload["grant_type"] = "refresh_token";
+                reqPayload["refresh_token"] = onDiskRefresh;
+                reqPayload["client_id"] = OAuthClientId;
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(ser.Serialize(reqPayload));
+
+                string respBody = null;
+                HttpWebRequest req = null;
+                try
+                {
+                    req = (HttpWebRequest)WebRequest.Create(TokenUrl());
+                    req.Method = "POST";
+                    req.Timeout = 15000;
+                    req.ReadWriteTimeout = 15000;
+                    req.ContentType = "application/json";
+                    req.Accept = "application/json";
+                    req.UserAgent = ResolveUserAgent();
+                    req.ContentLength = bodyBytes.Length;
+                    registerRequest(req);
+                    if (isCancelled()) return false;
+
+                    using (Stream reqStream = req.GetRequestStream())
+                        reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        if ((int)resp.StatusCode != 200) return false;
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                            respBody = sr.ReadToEnd();
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    registerRequest(null);
+                }
+
+                if (string.IsNullOrEmpty(respBody) || isCancelled()) return false;
+
+                Dictionary<string, object> respObj = ser.DeserializeObject(respBody) as Dictionary<string, object>;
+                if (!ApplyTokenResponseToDisk(credPath, respObj, out newToken, out newExpiresUtc, out newFp, out newMtimeUtc))
+                    return false;
+
+                RecordOAuthRefreshUtc(DateTime.UtcNow);
+                rotatedByRemote = true;
+                return true;
+            }
+            finally
+            {
+                try { lockFs.Dispose(); } catch { }
+            }
         }
 
         static DateTime? ParseRetryAfterUtc(string v, DateTime nowUtc)
@@ -994,12 +1582,37 @@ namespace ClaudeUsageIsland
                 res.ErrorKind = UsageErrorKind.AuthExpired;
                 return res;
             }
-            if (!skipExpiryCheck && expiresUtc.HasValue && expiresUtc.Value <= DateTime.UtcNow.AddSeconds(30))
+
+            // Proactive single-flight OAuth refresh when within 5 minutes of expiry.
+            bool refreshedAlready = false;
+            if (!skipExpiryCheck && expiresUtc.HasValue && expiresUtc.Value <= DateTime.UtcNow.AddSeconds(ProactiveRefreshLeadSeconds))
             {
-                res.ErrorKind = UsageErrorKind.AuthExpired;
-                return res;
+                string nTok, nFp;
+                DateTime? nExp, nMtime;
+                bool rotatedByRemote;
+                if (TrySingleFlightRefresh(token, isCancelled, registerRequest, out nTok, out nExp, out nFp, out nMtime, out rotatedByRemote))
+                {
+                    token = nTok;
+                    expiresUtc = nExp;
+                    fp = nFp;
+                    res.CredFingerprint = nFp;
+                    res.CredMtimeUtc = nMtime;
+                    res.TokenRefreshed = rotatedByRemote;
+                    refreshedAlready = true;
+                }
+                else if (isCancelled())
+                {
+                    res.Cancelled = true;
+                    return res;
+                }
+                else if (expiresUtc.Value <= DateTime.UtcNow.AddSeconds(30))
+                {
+                    res.ErrorKind = UsageErrorKind.AuthExpired;
+                    return res;
+                }
             }
 
+            string userAgent = ResolveUserAgent();
             string body = null;
             for (int httpAttempt = 0; httpAttempt < 2; httpAttempt++)
             {
@@ -1012,15 +1625,18 @@ namespace ClaudeUsageIsland
                     req.Timeout = 15000;
                     req.ReadWriteTimeout = 15000;
                     req.Accept = "application/json";
-                    req.UserAgent = "claude-usage-island/1.0";
+                    req.UserAgent = userAgent;
                     req.Headers["Authorization"] = "Bearer " + token;
                     req.Headers["anthropic-beta"] = "oauth-2025-04-20";
                     registerRequest(req);
                     if (isCancelled()) { res.Cancelled = true; return res; }
 
                     using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                    using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
-                        body = sr.ReadToEnd();
+                    {
+                        res.StatusCode = (int)resp.StatusCode;
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                            body = sr.ReadToEnd();
+                    }
                     break;
                 }
                 catch (WebException ex)
@@ -1035,27 +1651,47 @@ namespace ClaudeUsageIsland
                         if (r != null)
                         {
                             int code = (int)r.StatusCode;
+                            res.StatusCode = code;
                             if (code == 429)
                             {
+                                if (httpAttempt == 0 && !refreshedAlready && CanRefreshForRateLimit(DateTime.UtcNow))
+                                {
+                                    string nTok, nFp;
+                                    DateTime? nExp, nMtime;
+                                    bool rotatedByRemote;
+                                    if (TrySingleFlightRefresh(token, isCancelled, registerRequest, out nTok, out nExp, out nFp, out nMtime, out rotatedByRemote))
+                                    {
+                                        token = nTok;
+                                        expiresUtc = nExp;
+                                        fp = nFp;
+                                        res.CredFingerprint = nFp;
+                                        res.CredMtimeUtc = nMtime;
+                                        res.TokenRefreshed = rotatedByRemote;
+                                        refreshedAlready = true;
+                                        continue;
+                                    }
+                                    if (isCancelled()) { res.Cancelled = true; return res; }
+                                }
                                 res.ErrorKind = UsageErrorKind.RateLimited;
                                 res.RetryAfterUtc = ParseRetryAfterUtc(r.Headers["Retry-After"], DateTime.UtcNow);
                                 return res;
                             }
                             if (code == 401 || code == 403)
                             {
-                                if (httpAttempt == 0)
+                                if (httpAttempt == 0 && !refreshedAlready)
                                 {
                                     string nTok, nFp;
                                     DateTime? nExp, nMtime;
-                                    UsageErrorKind nErr;
-                                    if (ReadCredential(isCancelled, out nTok, out nExp, out nFp, out nMtime, out nErr)
-                                        && nFp != fp
-                                        && (!nExp.HasValue || nExp.Value > DateTime.UtcNow.AddSeconds(30)))
+                                    bool rotatedByRemote;
+                                    if (TrySingleFlightRefresh(token, isCancelled, registerRequest, out nTok, out nExp, out nFp, out nMtime, out rotatedByRemote))
                                     {
                                         token = nTok;
+                                        expiresUtc = nExp;
                                         fp = nFp;
                                         res.CredFingerprint = nFp;
                                         res.CredMtimeUtc = nMtime;
+                                        res.TokenRefreshed = rotatedByRemote;
+                                        refreshedAlready = true;
                                         continue;
                                     }
                                     if (isCancelled()) { res.Cancelled = true; return res; }
@@ -1064,7 +1700,6 @@ namespace ClaudeUsageIsland
                                 return res;
                             }
                             res.ErrorKind = UsageErrorKind.ServerError;
-                            res.StatusCode = code;
                             return res;
                         }
                     }
@@ -1725,8 +2360,10 @@ namespace ClaudeUsageIsland
         System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer credDebounceTimer = new System.Windows.Forms.Timer();
+        System.Windows.Forms.Timer activityDebounceTimer = new System.Windows.Forms.Timer();
         System.Windows.Forms.Timer resetUiTimer = new System.Windows.Forms.Timer();
         FileSystemWatcher credWatcher;
+        FileSystemWatcher activityWatcher;
         NotifyIcon tray = new NotifyIcon();
         ContextMenuStrip menu = new ContextMenuStrip();
         Icon trayIcon;
@@ -1826,8 +2463,15 @@ namespace ClaudeUsageIsland
             credDebounceTimer.Tick += delegate
             {
                 credDebounceTimer.Stop();
-                if (ProviderEnabled(ProviderId.Claude))
+                if (ProviderEnabled(ProviderId.Claude) && !UsageClient.WasRecentSelfWrite(DateTime.UtcNow))
                     ApplyEffects(ProviderId.Claude, UsageStateMachine.OnCredentialsChanged(claudeState, DateTime.UtcNow));
+            };
+            activityDebounceTimer.Interval = 3000;
+            activityDebounceTimer.Tick += delegate
+            {
+                activityDebounceTimer.Stop();
+                if (ProviderEnabled(ProviderId.Claude))
+                    ApplyEffects(ProviderId.Claude, UsageStateMachine.OnClaudeActivity(claudeState, DateTime.UtcNow));
             };
             resetUiTimer.Tick += delegate
             {
@@ -1898,6 +2542,7 @@ namespace ClaudeUsageIsland
             uiTimer.Dispose();
             hoverTimer.Dispose();
             credDebounceTimer.Dispose();
+            activityDebounceTimer.Dispose();
             resetUiTimer.Dispose();
             DisposeMenuItems();
             menu.Dispose();
@@ -2006,18 +2651,67 @@ namespace ClaudeUsageIsland
                 credWatcher = w;
             }
             catch { }
+            EnsureActivityWatcher();
+        }
+
+        void EnsureActivityWatcher()
+        {
+            if (claudeState.ShuttingDown || activityWatcher != null) return;
+            string cfgDir = UsageClient.ConfigDir();
+            string projDir = Path.Combine(cfgDir, "projects");
+            string watchDir = Directory.Exists(projDir) ? projDir : cfgDir;
+            if (!Directory.Exists(watchDir)) return;
+            try
+            {
+                FileSystemWatcher aw = new FileSystemWatcher(watchDir);
+                aw.IncludeSubdirectories = true;
+                aw.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.CreationTime;
+                FileSystemEventHandler onAct = delegate(object sender, FileSystemEventArgs e)
+                {
+                    string name = e != null ? (e.Name ?? "") : "";
+                    if (name.IndexOf(".credentials", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                        name.EndsWith(".lock", StringComparison.OrdinalIgnoreCase))
+                        return;
+                    PostToUi(delegate
+                    {
+                        if (!claudeState.ShuttingDown && !IsDisposed && ProviderEnabled(ProviderId.Claude))
+                        {
+                            activityDebounceTimer.Stop();
+                            activityDebounceTimer.Start();
+                        }
+                    });
+                };
+                aw.Changed += onAct;
+                aw.Created += onAct;
+                aw.EnableRaisingEvents = true;
+                activityWatcher = aw;
+            }
+            catch { }
         }
 
         void StopCredWatcher()
         {
-            if (credWatcher == null) return;
-            try
+            if (credWatcher != null)
             {
-                credWatcher.EnableRaisingEvents = false;
-                credWatcher.Dispose();
+                try
+                {
+                    credWatcher.EnableRaisingEvents = false;
+                    credWatcher.Dispose();
+                }
+                catch { }
+                credWatcher = null;
             }
-            catch { }
-            credWatcher = null;
+            if (activityWatcher != null)
+            {
+                try
+                {
+                    activityWatcher.EnableRaisingEvents = false;
+                    activityWatcher.Dispose();
+                }
+                catch { }
+                activityWatcher = null;
+            }
         }
 
         void CancelInFlight(ProviderId id, long gen)
@@ -2177,6 +2871,7 @@ namespace ClaudeUsageIsland
                 uiTimer.Stop();
                 hoverTimer.Stop();
                 credDebounceTimer.Stop();
+                activityDebounceTimer.Stop();
                 resetUiTimer.Stop();
             }
             else if (fx.StopPollTimer)
@@ -3744,8 +4439,8 @@ namespace ClaudeUsageIsland
                 menu.Items.Add(infoNone);
             }
 
-            bool canRefresh = (showC && !claudeState.IsRateLimited(nowUtc)) || (showA && !agyState.IsRateLimited(nowUtc)) || showS;
-            ToolStripMenuItem refreshItem = Item("Refresh now", false, delegate { RefreshNow(); });
+            bool canRefresh = showC || showA || showS;
+            ToolStripMenuItem refreshItem = Item("Refresh Usage", false, delegate { RefreshNow(); });
             refreshItem.Enabled = canRefresh;
             menu.Items.Add(refreshItem);
             menu.Items.Add(new ToolStripSeparator());
@@ -3833,7 +4528,7 @@ namespace ClaudeUsageIsland
             menu.Items.Add(op);
 
             ToolStripMenuItem every = new ToolStripMenuItem("Refresh every");
-            foreach (int sec in new[] { 15, 30, 60, 120, 300, 600, 900 })
+            foreach (int sec in new[] { 15, 30, 60, 120, 300, 600, 720, 900 })
             {
                 int v = sec;
                 string label = sec < 60 ? (sec + " sec") : ((sec / 60) + " min");
