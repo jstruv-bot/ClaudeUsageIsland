@@ -2,19 +2,22 @@ name: macOS build
 
 on:
   push:
-    paths:
-      - "mac/**"
-      - ".github/workflows/mac.yml"
+    tags:
+      - "v*"
   workflow_dispatch:
-  release:
-    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -108,7 +111,12 @@ jobs:
             expired-cached.png
           if-no-files-found: ignore
       - name: Attach to release
-        if: github.event_name == 'release'
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" mac/dist/ClaudeUsageIsland-mac.zip --clobber --repo "${{ github.repository }}"
+        run: |
+          if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" mac/dist/ClaudeUsageIsland-mac.zip --clobber --repo "${{ github.repository }}"
+          else
+            echo "No GitHub Release found for tag ${{ github.ref_name }}; skipping release asset upload."
+          fi
